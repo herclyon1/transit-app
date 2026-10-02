@@ -59,12 +59,12 @@ extension TravelMode {
         }
     }
 
-    /// System green for walking, system blue for cycling, gray for transit.
+    /// System green for walking, system blue for cycling, system purple for transit.
     var color: Color {
         switch self {
         case .walk: .green
         case .bike: .blue
-        case .transit: .gray
+        case .transit: .purple
         }
     }
 
