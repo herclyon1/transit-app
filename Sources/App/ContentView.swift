@@ -503,7 +503,7 @@ struct ContentView: View {
             let byStep = reach.refineSpacing.keys.sorted().map { step in
                 "\(Int((TransitGrid.fineKm * Double(step) * 1000).rounded())) m: \(reach.refineSpacing[step]!)"
             }.joined(separator: ", ")
-            lines.append("round2 ring cells \(cells) measured at \(byStep)")
+            lines.append("ring cells \(cells) finally measured at \(byStep)")
             lines.append("round3 nodes around far stations hit + ring cells at 222 m \(reach.round3)")
             if let st = reach.stations { lines.append("stations: \(st)") }
             lines.append("far stations within 35 min: \(reach.stationHits.count)")
