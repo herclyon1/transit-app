@@ -4,6 +4,16 @@ import Foundation
 
 func check(_ cond: Bool, _ msg: String) { if !cond { print("FAIL: \(msg)"); exit(1) } }
 
+// Child mode for check 8: `--hammer <ledger file> <identifier> <count>` records
+// one request at a time through the shared, locked ledger file.
+if CommandLine.arguments.count == 5, CommandLine.arguments[1] == "--hammer" {
+    let store = LedgerStore(url: URL(fileURLWithPath: CommandLine.arguments[2]))
+    for _ in 0 ..< Int(CommandLine.arguments[4])! {
+        store.update { $0.record(CommandLine.arguments[3], count: 1, now: Date()) }
+    }
+    exit(0)
+}
+
 // 1. Grid: about 400 coarse points inside 15 km, ~1.33 km apart.
 let umeda = GeoPoint(latitude: 34.7025, longitude: 135.4959)
 let grid = TransitGrid(origin: umeda)
@@ -106,5 +116,26 @@ check(try JSONDecoder().decode(QuotaLedger.self, from: data).remaining("a", now:
 // 7. Helper output with nulls decodes.
 let out = try JSONDecoder().decode(HelperOutput.self, from: Data(#"{"identifier":"com.herclyon.chizu.eta1","elapsedMs":800,"results":[{"minutes":12.5},{"minutes":null,"error":"throttled","detail":"quota resets in 26 s","resetSeconds":26},{"minutes":null,"error":"notFound","detail":"no transit route"}]}"#.utf8))
 check(out.results.count == 3 && out.results[0].minutes == 12.5 && out.results[1].resetSeconds == 26 && out.results[2].error == "notFound", "helper output")
+
+// 8. Two processes writing the same ledger file at once lose nothing
+// (the bug before: each Chizu kept its own copy and the last save won).
+let dir = FileManager.default.temporaryDirectory.appendingPathComponent("chizu-ledger-\(getpid())")
+try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+let ledgerFile = dir.appendingPathComponent("quota-ledger.json")
+let me = URL(fileURLWithPath: CommandLine.arguments[0])
+let children = (0 ..< 2).map { _ -> Process in
+    let p = Process()
+    p.executableURL = me
+    p.arguments = ["--hammer", ledgerFile.path, "com.herclyon.chizu.eta1", "300"]
+    try! p.run()
+    return p
+}
+children.forEach { $0.waitUntilExit() }
+let shared = LedgerStore(url: ledgerFile).read()
+let used = QuotaLedger.perWindow - shared.remaining("com.herclyon.chizu.eta1", now: Date())
+let recorded = shared.uses["com.herclyon.chizu.eta1"]?.count ?? 0
+print("two processes x 300 records -> \(recorded) in the shared ledger")
+check(recorded == 600 && used == 50, "no lost updates across processes")
+try? FileManager.default.removeItem(at: dir)
 
 print("ALL TRANSIT CHECKS PASSED")

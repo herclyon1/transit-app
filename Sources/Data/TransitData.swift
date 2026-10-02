@@ -17,9 +17,9 @@ import os
 // ("BurstThrottler", keyed on "app:<identifier>"). The app therefore ships
 // the same small eta-helper executable twenty times under different
 // identifiers (Contents/Helpers/eta1 ... eta20, see
-// Scripts/embed-eta-helpers.sh), signs more copies at run time when a
-// minute's quota runs short (up to 100 identifiers), and keeps its own
-// per-identifier ledger.
+// Scripts/embed-eta-helpers.sh), signs 80 more copies in the background at
+// launch (100 identifiers, 5000 requests a minute), and keeps a
+// per-identifier ledger in a file shared by every running Chizu.
 
 // MARK: - Grid
 
@@ -396,14 +396,10 @@ struct RoundStats: Sendable, CustomStringConvertible {
     var skipped = 0
     /// Helper launches.
     var requests = 0
-    /// Identifiers signed during this round because the pool ran short,
-    /// with how long each codesign took.
-    var mintMs: [Int] = []
     var ms = 0
 
     var description: String {
-        let mint = mintMs.isEmpty ? "0" : "\(mintMs.count) (codesign ms min \(mintMs.min()!) max \(mintMs.max()!) sum \(mintMs.reduce(0, +)))"
-        return "points \(points) ok \(ok) noRoute \(noRoute) failed \(failed) throttled \(throttled) unanswered \(unanswered) skipped \(skipped) helperRuns \(requests) newIdentifiers \(mint) \(ms) ms"
+        "points \(points) ok \(ok) noRoute \(noRoute) failed \(failed) throttled \(throttled) unanswered \(unanswered) skipped \(skipped) helperRuns \(requests) \(ms) ms"
     }
 }
 
@@ -420,6 +416,57 @@ struct TransitReach: Sendable {
     var warning: String?
 }
 
+// MARK: - Shared files
+
+/// An exclusive advisory lock (flock) on a file, shared by every Chizu
+/// process on the Mac.
+struct FileLock {
+    let path: String
+
+    func lock() -> Int32 {
+        let fd = open(path, O_CREAT | O_RDWR, 0o644)
+        if fd >= 0 { flock(fd, LOCK_EX) }
+        return fd
+    }
+
+    func unlock(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        flock(fd, LOCK_UN)
+        close(fd)
+    }
+
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        let fd = lock()
+        defer { unlock(fd) }
+        return try body()
+    }
+}
+
+/// The quota ledger as a JSON file guarded by a file lock, so several
+/// Chizu instances (all sharing the same identifiers) never overwrite each
+/// other's counts: every change is read-modify-write under the lock.
+struct LedgerStore: Sendable {
+    let url: URL
+
+    private var lock: FileLock { FileLock(path: url.path + ".lock") }
+
+    func update<T>(_ body: (inout QuotaLedger) -> T) -> T {
+        lock.withLock {
+            var ledger = (try? JSONDecoder().decode(QuotaLedger.self, from: Data(contentsOf: url))) ?? QuotaLedger()
+            ledger.prune(now: Date())
+            let result = body(&ledger)
+            if let data = try? JSONEncoder().encode(ledger) { try? data.write(to: url, options: .atomic) }
+            return result
+        }
+    }
+
+    func read() -> QuotaLedger {
+        lock.withLock {
+            (try? JSONDecoder().decode(QuotaLedger.self, from: Data(contentsOf: url))) ?? QuotaLedger()
+        }
+    }
+}
+
 // MARK: - Service
 
 #if os(macOS)
@@ -429,116 +476,173 @@ struct EtaHelper: Sendable {
     let url: URL
 }
 
+/// What filling the helper pool at launch did.
+struct PrewarmReport: Sendable, CustomStringConvertible {
+    var reused = 0
+    var signed = 0
+    /// Existing copies re-signed (same identifier) because the bundled
+    /// helper changed since they were made.
+    var refreshed = 0
+    var failed = 0
+    var pool = 0
+    var codesignMs: [Int] = []
+    var ms = 0
+
+    var description: String {
+        let each = codesignMs.isEmpty ? "" : ", codesign ms min \(codesignMs.min()!) max \(codesignMs.max()!)"
+        return "pool \(pool): reused \(reused), signed \(signed), refreshed \(refreshed), failed \(failed), in \(ms) ms\(each)"
+    }
+}
+
 /// Runs the helpers and builds the reach. It launches helper executables
 /// with Process, so the app only uses it on macOS.
 ///
-/// The pool starts with the twenty helpers in the app bundle. When a
-/// request needs more than the pool can still do this minute, the service
-/// copies eta-helper to ~/Library/Application Support/Chizu/helpers and
-/// ad-hoc signs each copy with a fresh identifier
-/// (com.herclyon.chizu.eta.<random>), up to `poolLimit` identifiers in all.
+/// The pool is the twenty helpers in the app bundle plus copies in
+/// ~/Library/Application Support/Chizu/helpers, each ad-hoc signed with its
+/// own identifier (com.herclyon.chizu.eta.<random>). Right after launch the
+/// app fills the pool to `poolLimit` identifiers in the background
+/// (`prewarm`), so a tap never waits for codesign. Copies are kept across
+/// launches; they are re-signed only when the bundled helper changed.
 /// Identifiers whose minute has passed are simply used again.
 actor TransitReachService {
     static let bundledCount = 20
     static let poolLimit = 100
+    static let supportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Chizu")
     static let shared = TransitReachService(
         bundledDirectory: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers"),
-        mintDirectory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Chizu/helpers")
+        supportDirectory: supportDirectory
     )
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "transit")
-    private static let ledgerKey = "etaQuotaLedger"
     private static let cacheLifetime: TimeInterval = 600
     private static let mintPrefix = "eta."
+    /// codesign runs at once while filling the pool.
+    private static let signingWidth = 8
 
     let bundledDirectory: URL
     let mintDirectory: URL
+    private let ledger: LedgerStore
     private var pool: [EtaHelper]
-    private var ledger: QuotaLedger
+    private var prewarmTask: Task<PrewarmReport, Never>?
     private var cache: [GeoPoint: (date: Date, reach: TransitReach)] = [:]
 
-    init(bundledDirectory: URL, mintDirectory: URL) {
+    init(bundledDirectory: URL, supportDirectory: URL) {
         self.bundledDirectory = bundledDirectory
-        self.mintDirectory = mintDirectory
-        pool = (1 ... Self.bundledCount).map {
-            EtaHelper(identifier: "com.herclyon.chizu.eta\($0)", url: bundledDirectory.appendingPathComponent("eta\($0)"))
-        }
-        pool += Self.loadMinted(in: mintDirectory, source: bundledDirectory.appendingPathComponent("eta1"))
-        if let data = UserDefaults.standard.data(forKey: Self.ledgerKey),
-           let saved = try? JSONDecoder().decode(QuotaLedger.self, from: data) {
-            ledger = saved
-        } else {
-            ledger = QuotaLedger()
+        mintDirectory = supportDirectory.appendingPathComponent("helpers")
+        try? FileManager.default.createDirectory(at: mintDirectory, withIntermediateDirectories: true)
+        ledger = LedgerStore(url: supportDirectory.appendingPathComponent("quota-ledger.json"))
+        pool = Self.bundled(in: bundledDirectory) + Self.minted(in: mintDirectory)
+        // The ledger used to live in UserDefaults (per process, overwritten
+        // by whichever instance saved last); it is a shared file now.
+        UserDefaults.standard.removeObject(forKey: "etaQuotaLedger")
+    }
+
+    private static func bundled(in directory: URL) -> [EtaHelper] {
+        (1 ... bundledCount).map {
+            EtaHelper(identifier: "com.herclyon.chizu.eta\($0)", url: directory.appendingPathComponent("eta\($0)"))
         }
     }
 
-    /// Helpers signed on earlier runs. Copies older than the bundled helper
-    /// (the app was rebuilt since) are deleted; fresh ones replace them on demand.
-    private static func loadMinted(in directory: URL, source: URL) -> [EtaHelper] {
-        let fm = FileManager.default
-        let sourceDate = (try? fm.attributesOfItem(atPath: source.path)[.modificationDate] as? Date) ?? .distantPast
-        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return [] }
-        var helpers: [EtaHelper] = []
-        for name in names.sorted() where name.hasPrefix(mintPrefix) {
-            let url = directory.appendingPathComponent(name)
-            let date = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? .distantPast
-            if date < sourceDate {
-                try? fm.removeItem(at: url)
-                continue
-            }
-            let tag = name.dropFirst(mintPrefix.count)
-            helpers.append(EtaHelper(identifier: "com.herclyon.chizu.eta.\(tag)", url: url))
+    private static func minted(in directory: URL) -> [EtaHelper] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return names.sorted().filter { $0.hasPrefix(mintPrefix) }.map { name in
+            EtaHelper(identifier: "com.herclyon.chizu.eta.\(name.dropFirst(mintPrefix.count))", url: directory.appendingPathComponent(name))
         }
-        return helpers
-    }
-
-    private func saveLedger() {
-        ledger.prune(now: Date())
-        if let data = try? JSONEncoder().encode(ledger) { UserDefaults.standard.set(data, forKey: Self.ledgerKey) }
     }
 
     /// Requests Apple will still take this minute, over the whole pool.
     func quotaLeft() -> Int {
         let now = Date()
-        return pool.reduce(0) { $0 + ledger.remaining($1.identifier, now: now) }
+        let current = ledger.read()
+        return pool.reduce(0) { $0 + current.remaining($1.identifier, now: now) }
     }
 
     var poolSize: Int { pool.count }
 
-    /// Signs new identifiers until the pool can take `needed` more requests
-    /// this minute, or the pool is full. Returns each codesign's duration.
-    private func growPool(toCover needed: Int) async -> [Int] {
-        let short = needed - quotaLeft()
-        guard short > 0 else { return [] }
-        let count = min((short + QuotaLedger.perWindow - 1) / QuotaLedger.perWindow, Self.poolLimit - pool.count)
-        guard count > 0 else { return [] }
-        let source = bundledDirectory.appendingPathComponent("eta1")
-        let directory = mintDirectory
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let minted = await withTaskGroup(of: (EtaHelper?, Int).self) { group in
-            for _ in 0 ..< count {
-                group.addTask { await Self.mint(from: source, into: directory) }
-            }
-            var all: [(EtaHelper?, Int)] = []
-            for await item in group { all.append(item) }
-            return all
-        }
-        let helpers = minted.compactMap(\.0)
-        pool += helpers
-        let failed = minted.count - helpers.count
-        Self.log.notice("signed \(helpers.count, privacy: .public) new helper identifiers (\(failed, privacy: .public) failed); pool \(self.pool.count, privacy: .public)")
-        return minted.map(\.1)
+    /// Fills the pool to `poolLimit` once per launch; later calls (and taps
+    /// that arrive while it runs) wait for the same work.
+    func prewarm() async -> PrewarmReport {
+        if let prewarmTask { return await prewarmTask.value }
+        let task = Task { await self.fillPool() }
+        prewarmTask = task
+        return await task.value
     }
 
-    /// Copies the helper and ad-hoc signs it with a new identifier.
-    private static func mint(from source: URL, into directory: URL) async -> (EtaHelper?, Int) {
+    /// Under the helpers-folder lock (another Chizu may be filling it too):
+    /// re-sign stale copies, sign new ones up to the limit, reload the pool.
+    private func fillPool() async -> PrewarmReport {
         let start = Date()
-        let tag = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
-        let identifier = "com.herclyon.chizu.eta.\(tag)"
-        let url = directory.appendingPathComponent(mintPrefix + tag)
-        let ok: Bool
+        var report = PrewarmReport()
+        let source = bundledDirectory.appendingPathComponent("eta1")
+        guard let sourceData = try? Data(contentsOf: source) else { return report }
+        let folderLock = FileLock(path: mintDirectory.appendingPathComponent(".lock").path)
+        let fd = folderLock.lock()
+        defer { folderLock.unlock(fd) }
+
+        var existing = Self.minted(in: mintDirectory)
+        // Which build the copies came from: the bundled helper's bytes.
+        let stampURL = mintDirectory.appendingPathComponent(".source")
+        let fingerprint = Self.fingerprint(sourceData)
+        let stale = (try? String(contentsOf: stampURL, encoding: .utf8)) != fingerprint
+
+        var jobs: [(identifier: String, url: URL)] = []
+        if stale { jobs += existing.map { ($0.identifier, $0.url) } }
+        let missing = max(0, Self.poolLimit - Self.bundledCount - existing.count)
+        for _ in 0 ..< missing {
+            let tag = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+            jobs.append(("com.herclyon.chizu.eta.\(tag)", mintDirectory.appendingPathComponent(Self.mintPrefix + tag)))
+        }
+        report.reused = stale ? 0 : existing.count
+
+        var results: [(ok: Bool, ms: Int, url: URL)] = []
+        await withTaskGroup(of: (Bool, Int, URL).self) { group in
+            var next = 0
+            func add() {
+                guard next < jobs.count else { return }
+                let job = jobs[next]
+                next += 1
+                group.addTask { await Self.sign(source: source, to: job.url, identifier: job.identifier) }
+            }
+            for _ in 0 ..< Self.signingWidth { add() }
+            for await r in group {
+                results.append((r.0, r.1, r.2))
+                add()
+            }
+        }
+        let existingURLs = Set(existing.map(\.url))
+        for r in results {
+            report.codesignMs.append(r.ms)
+            if !r.ok { report.failed += 1 } else if existingURLs.contains(r.url) { report.refreshed += 1 } else { report.signed += 1 }
+        }
+        if report.failed == 0 { try? fingerprint.write(to: stampURL, atomically: true, encoding: .utf8) }
+
+        existing = Self.minted(in: mintDirectory)
+        pool = Self.bundled(in: bundledDirectory) + existing
+        report.pool = pool.count
+        report.ms = Int(Date().timeIntervalSince(start) * 1000)
+        Self.log.notice("prewarm \(report.description, privacy: .public)")
+        return report
+    }
+
+    /// Size plus a cheap checksum of the helper's bytes; changes when a
+    /// rebuild changes the helper.
+    private static func fingerprint(_ data: Data) -> String {
+        var a: UInt64 = 1, b: UInt64 = 0
+        for byte in data {
+            a = (a &+ UInt64(byte)) % 4_294_967_291
+            b = (b &+ a) % 4_294_967_291
+        }
+        return "\(data.count)-\(a)-\(b)"
+    }
+
+    /// Copies the helper to `url` and ad-hoc signs it with `identifier`.
+    private static func sign(source: URL, to url: URL, identifier: String) async -> (Bool, Int, URL) {
+        let start = Date()
+        let fm = FileManager.default
+        var ok = false
         do {
-            try FileManager.default.copyItem(at: source, to: url)
+            if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+            try fm.copyItem(at: source, to: url)
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
             process.arguments = ["--force", "--sign", "-", "--identifier", identifier, url.path]
@@ -554,13 +658,11 @@ actor TransitReachService {
         } catch {
             ok = false
         }
-        let ms = Int(Date().timeIntervalSince(start) * 1000)
         if !ok {
             log.error("could not sign \(url.lastPathComponent, privacy: .public)")
-            try? FileManager.default.removeItem(at: url)
-            return (nil, ms)
+            try? fm.removeItem(at: url)
         }
-        return (EtaHelper(identifier: identifier, url: url), ms)
+        return (ok, Int(Date().timeIntervalSince(start) * 1000), url)
     }
 
     /// Fetches the coarse grid, hands its rings to `firstDraw` so the map can
@@ -579,6 +681,8 @@ actor TransitReachService {
             throw TransitError.helpersMissing
         }
 
+        // A tap right after launch waits for the pool to be filled.
+        _ = await prewarm()
         let start = Date()
         let grid = TransitGrid(origin: origin)
         var field = TransitField(grid: grid)
@@ -594,15 +698,12 @@ actor TransitReachService {
         let firstDrawMs = Int(Date().timeIntervalSince(start) * 1000)
         try Task.checkCancellation()
 
-        // Refine as far as the quota goes once the pool has grown to its
-        // limit; cells left out keep the coarse interpolation, which is still
-        // a complete picture.
+        // Refine as far as the quota goes; cells left out keep the coarse
+        // interpolation, which is still a complete picture.
         let wanted = field.refineNodes()
-        let mintMs = await growPool(toCover: wanted.count)
         let affordable = min(wanted.count, quotaLeft())
         var refine = try await fetch(Array(wanted.prefix(affordable)), into: &field, departure: departure)
         refine.skipped = wanted.count - affordable
-        refine.mintMs = mintMs + refine.mintMs
         try Task.checkCancellation()
 
         let rings = field.rings()
@@ -633,23 +734,31 @@ actor TransitReachService {
         var pending = nodes
 
         while !pending.isEmpty {
-            // Sign new identifiers if the pool cannot take the rest this minute.
-            stats.mintMs += await growPool(toCover: pending.count)
-            // Hand out batches to identifiers with quota left, fullest first.
-            let now = Date()
-            ledger.prune(now: now)
-            let ids = pool
-                .map { (helper: $0, left: ledger.remaining($0.identifier, now: now)) }
-                .filter { $0.left > 0 }
-                .sorted { $0.left > $1.left }
-            var batches: [(helper: EtaHelper, nodes: [(x: Int, y: Int)])] = []
-            for id in ids where !pending.isEmpty {
-                let take = min(id.left, pending.count)
-                batches.append((id.helper, Array(pending.prefix(take))))
-                pending.removeFirst(take)
-                ledger.record(id.helper.identifier, count: take, now: now)
+            // Hand out batches to identifiers with quota left, fullest first,
+            // reserving them in the shared ledger in one locked step.
+            let helpers = pool
+            let want = pending.count
+            let plan: [(helper: EtaHelper, take: Int)] = ledger.update { ledger in
+                let now = Date()
+                var left = want
+                var plan: [(helper: EtaHelper, take: Int)] = []
+                let ids = helpers
+                    .map { (helper: $0, left: ledger.remaining($0.identifier, now: now)) }
+                    .filter { $0.left > 0 }
+                    .sorted { $0.left > $1.left }
+                for id in ids where left > 0 {
+                    let take = min(id.left, left)
+                    plan.append((id.helper, take))
+                    left -= take
+                    ledger.record(id.helper.identifier, count: take, now: now)
+                }
+                return plan
             }
-            saveLedger()
+            var batches: [(helper: EtaHelper, nodes: [(x: Int, y: Int)])] = []
+            for step in plan {
+                batches.append((step.helper, Array(pending.prefix(step.take))))
+                pending.removeFirst(step.take)
+            }
             if batches.isEmpty { break }
 
             let outputs = try await withThrowingTaskGroup(of: (EtaHelper, [(x: Int, y: Int)], HelperOutput?).self) { group in
@@ -689,7 +798,8 @@ actor TransitReachService {
                         pending.append(n)
                         if !blocked {
                             blocked = true
-                            ledger.block(helper.identifier, seconds: r.resetSeconds, now: Date())
+                            let id = helper.identifier, reset = r.resetSeconds
+                            ledger.update { $0.block(id, seconds: reset, now: Date()) }
                         }
                     } else {
                         field[n.x, n.y] = .noRoute
@@ -697,7 +807,6 @@ actor TransitReachService {
                     }
                 }
             }
-            saveLedger()
             try Task.checkCancellation()
         }
 
@@ -717,17 +826,26 @@ actor TransitReachService {
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
 
+        // Exit is observed through terminationHandler, set before launch.
+        // waitUntilExit spins the calling thread's run loop and, on a Swift
+        // concurrency thread, was seen to hang for good after the helper had
+        // already exited (05:29, sampled: stuck in -[NSConcreteTask waitUntilExit]).
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+
         return try await withTaskCancellationHandler {
             try process.run()
             stdin.fileHandleForWriting.write(input)
             try? stdin.fileHandleForWriting.close()
-            // Read to EOF off the cooperative pool so a full pipe never blocks the helper.
+            // Read to EOF and wait for the exit off the cooperative pool, so a
+            // full pipe never blocks the helper and no Swift thread blocks.
             let data = await withCheckedContinuation { (continuation: CheckedContinuation<Data, Never>) in
                 DispatchQueue.global().async {
-                    continuation.resume(returning: stdout.fileHandleForReading.readDataToEndOfFile())
+                    let data = stdout.fileHandleForReading.readDataToEndOfFile()
+                    exited.wait()
+                    continuation.resume(returning: data)
                 }
             }
-            process.waitUntilExit()
             try Task.checkCancellation()
             guard process.terminationStatus == 0 else {
                 log.error("\(helper.lastPathComponent, privacy: .public) exited \(process.terminationStatus, privacy: .public)")

@@ -235,6 +235,9 @@ struct ContentView: View {
             if origin != nil { startFetch() }
         }
         #if os(macOS)
+        // Sign the transit helpers' identifiers in the background now, so the
+        // first transit tap never waits for codesign.
+        .task(priority: .utility) { _ = await TransitReachService.shared.prewarm() }
         .onAppear { launchedWithoutDisplay = Self.activeDisplayCount() == 0 }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
             rebuildMapIfLaunchedHeadless()
@@ -407,6 +410,8 @@ struct ContentView: View {
             position = .region(MKCoordinateRegion(center: point, span: MKCoordinateSpan(latitudeDelta: 0.32, longitudeDelta: 0.32)))
             travel = .transit
             origin = point
+            let prewarm = await TransitReachService.shared.prewarm()
+            print("prewarm \(prewarm)")
             let quota = await TransitReachService.shared.quotaLeft()
             let poolBefore = await TransitReachService.shared.poolSize
             startFetch()
