@@ -406,7 +406,9 @@ struct ContentView: View {
     /// "lat lon" per line) prints the contoured field's minutes at each point,
     /// for checking the map against directly queried times; `-dump <file>`
     /// writes every answered main-grid node ("x y minutes"); `-breakBatch
-    /// skip|drop` makes batching fail in the helpers, to test the fallback.
+    /// skip|drop` makes batching fail in the helpers, to test the fallback;
+    /// `-repeat` taps the same point a second time and prints how long that
+    /// took (a cache hit).
     private func runProbeIfRequested() async {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-probe") else { return }
@@ -445,9 +447,12 @@ struct ContentView: View {
             let quota = await TransitReachService.shared.quotaLeft()
             let poolBefore = await TransitReachService.shared.poolSize
             travel = .transit
+            let tapStart = Date()
             origin = point
             startFetch()
             await fetchTask?.value
+            // Tap to the final rings on the map (shapes set).
+            let tapMs = Int(Date().timeIntervalSince(tapStart) * 1000)
             let poolAfter = await TransitReachService.shared.poolSize
             let capacity = await TransitReachService.shared.capacity
             let batchAfter = await TransitReachService.shared.batchSize
@@ -455,6 +460,16 @@ struct ContentView: View {
                 point: point, quota: quota, pool: (poolBefore, poolAfter), capacity: capacity, batch: batchAfter,
                 reach: lastTransitReach, error: errorText
             )
+            print("tap to final map \(tapMs) ms, from cache: \(lastTransitReach?.fromCache == true ? "yes" : "no")")
+            if args.contains("-repeat") {
+                // The same point again in this process: as a second tap.
+                let again = Date()
+                origin = point
+                startFetch()
+                await fetchTask?.value
+                print("second tap to final map \(Int(Date().timeIntervalSince(again) * 1000)) ms, from cache: \(lastTransitReach?.fromCache == true ? "yes" : "no")")
+            }
+            fflush(stdout)
             if let path = option("-dump"), let field = lastTransitReach?.field {
                 // Every answered main-grid node: "x y minutes" (45 = no route).
                 var text = "ratio \(TransitGrid.ratio) size \(field.grid.size) centre \(field.grid.centre)\n"

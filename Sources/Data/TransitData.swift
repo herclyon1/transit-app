@@ -716,7 +716,7 @@ enum TransitError: LocalizedError, Equatable {
 }
 
 /// Counts for one round of queries.
-struct RoundStats: Sendable, CustomStringConvertible {
+struct RoundStats: Sendable, Codable, CustomStringConvertible {
     var points = 0
     var ok = 0
     var noRoute = 0
@@ -755,6 +755,8 @@ enum TransitSchedule {
     static let timeZone = TimeZone(identifier: "Asia/Tokyo")!
     static let weekday = 4 // Wednesday (Sunday = 1)
     static let hour = 10
+    /// Part of the result cache key: change it with the rule above.
+    static let rule = "weekly-wed-10:00-Asia/Tokyo"
 
     /// The first Wednesday 10:00 (Tokyo) strictly after `now`.
     static func departure(after now: Date) -> Date {
@@ -794,6 +796,8 @@ struct TransitReach: Sendable {
     var coarseMinutes: [Double]
     /// Shown under the map when the result is incomplete.
     var warning: String?
+    /// Read from the result cache (memory or disk), not fetched.
+    var fromCache = false
 
     /// False when any round ran short of quota (points left unanswered or
     /// skipped). Incomplete results are not cached.
@@ -864,7 +868,7 @@ struct Station: Codable, Sendable {
     var point: GeoPoint { GeoPoint(latitude: latitude, longitude: longitude) }
 }
 
-struct StationReport: Sendable, CustomStringConvertible {
+struct StationReport: Sendable, Codable, CustomStringConvertible {
     var tiles = 0
     var searched = 0
     var cached = 0
@@ -874,6 +878,136 @@ struct StationReport: Sendable, CustomStringConvertible {
 
     var description: String {
         "tiles \(tiles) (searched \(searched), from cache \(cached), failed \(failed)), stations 15-45 km \(stations), in \(ms) ms"
+    }
+}
+
+// MARK: - Result cache
+
+/// A complete tap's result as stored on disk: the rings as drawn plus what
+/// it takes to rebuild the contoured field (main-grid answers, far station
+/// and nearby-node minutes) for checks.
+struct StoredReach: Codable, Sendable {
+    struct Hit: Codable, Sendable { var name: String; var minutes: Double }
+
+    var key: String
+    var savedAt: Date
+    var origin: GeoPoint
+    var rings: [IsochroneRing]
+    var coarse: RoundStats
+    var refine: RoundStats
+    var round3: RoundStats
+    var stations: StationReport?
+    var stationHits: [Hit]
+    var totalMs: Int
+    var firstDrawMs: Int
+    var secondDrawMs: Int
+    var departure: Date?
+    var refineSpacing: [Int: Int]
+    var coarseMinutes: [Double]
+    /// Answered main-grid nodes: [x, y, minutes], minutes -1 = no route.
+    var nodes: [[Double]]
+    /// Far stations measured: [lat, lon, minutes].
+    var stationMinutes: [[Double]]
+    /// Measured points laid onto the raster (round 3): [lat, lon, minutes].
+    var overrides: [[Double]]
+
+    init(key: String, savedAt: Date, origin: GeoPoint, reach: TransitReach, field: TransitField,
+         stationMinutes: [(GeoPoint, Double)], overrides: [(GeoPoint, Double)]) {
+        self.key = key
+        self.savedAt = savedAt
+        self.origin = origin
+        rings = reach.rings
+        coarse = reach.coarse
+        refine = reach.refine
+        round3 = reach.round3
+        stations = reach.stations
+        stationHits = reach.stationHits.map { Hit(name: $0.name, minutes: $0.minutes) }
+        totalMs = reach.totalMs
+        firstDrawMs = reach.firstDrawMs
+        secondDrawMs = reach.secondDrawMs
+        departure = reach.departure
+        refineSpacing = reach.refineSpacing
+        coarseMinutes = reach.coarseMinutes
+        var nodes: [[Double]] = []
+        for y in 0 ..< field.grid.size {
+            for x in 0 ..< field.grid.size {
+                switch field[x, y] {
+                case let .minutes(m): nodes.append([Double(x), Double(y), m])
+                case .noRoute: nodes.append([Double(x), Double(y), -1])
+                default: break
+                }
+            }
+        }
+        self.nodes = nodes
+        self.stationMinutes = stationMinutes.map { [$0.0.latitude, $0.0.longitude, $0.1] }
+        self.overrides = overrides.map { [$0.0.latitude, $0.0.longitude, $0.1] }
+    }
+
+    /// The reach as a tap returns it, with the field and raster rebuilt.
+    func reach() -> TransitReach {
+        let grid = TransitGrid(origin: origin)
+        var field = TransitField(grid: grid)
+        for n in nodes where n.count == 3 {
+            let x = Int(n[0]), y = Int(n[1])
+            guard x >= 0, y >= 0, x < grid.size, y < grid.size else { continue }
+            field[x, y] = n[2] < 0 ? .noRoute : .minutes(n[2])
+        }
+        func pairs(_ rows: [[Double]]) -> [(GeoPoint, Double)] {
+            rows.filter { $0.count == 3 }.map { (GeoPoint(latitude: $0[0], longitude: $0[1]), $0[2]) }
+        }
+        var reach = TransitReach(
+            rings: rings, coarse: coarse, refine: refine, round3: round3,
+            totalMs: totalMs, firstDrawMs: firstDrawMs, coarseMinutes: coarseMinutes, warning: nil
+        )
+        reach.stations = stations
+        reach.stationHits = stationHits.map { ($0.name, $0.minutes) }
+        reach.secondDrawMs = secondDrawMs
+        reach.departure = departure
+        reach.refineSpacing = refineSpacing
+        reach.field = field
+        reach.raster = ReachRaster(inner: field, outer: OuterField(grid: grid), overrides: pairs(overrides), stations: pairs(stationMinutes))
+        reach.fromCache = true
+        return reach
+    }
+}
+
+/// Complete results kept on disk for a week. The departure is a fixed weekly
+/// time, so a point's answer only changes when Apple's timetable data does;
+/// the key carries the departure rule and `samplingRule`, so changing
+/// either makes old entries unreachable (and they expire on their own).
+struct ReachDiskCache: Sendable {
+    static let lifetime: TimeInterval = 7 * 24 * 3600
+    /// Bump whenever the grid, refinement, levels or contouring change.
+    static let samplingRule = "grid-1.33km-r6-ringcells-444m+222m-levels-20-25-30-35-v1"
+
+    let directory: URL
+
+    static func key(origin: GeoPoint, departureRule: String) -> String {
+        "\(samplingRule)|\(departureRule)|\(String(format: "%.5f,%.5f", origin.latitude, origin.longitude))"
+    }
+
+    /// File for a key: readable prefix plus a hash of the whole key.
+    func url(for key: String) -> URL {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325 // FNV-1a
+        for byte in key.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        let place = key.split(separator: "|").last.map(String.init) ?? "x"
+        return directory.appendingPathComponent("\(place.replacingOccurrences(of: ",", with: "_"))-\(String(hash, radix: 16)).json")
+    }
+
+    func load(_ key: String, now: Date = Date()) -> StoredReach? {
+        let file = url(for: key)
+        guard let data = try? Data(contentsOf: file),
+              let stored = try? JSONDecoder().decode(StoredReach.self, from: data) else { return nil }
+        guard stored.key == key, now.timeIntervalSince(stored.savedAt) < Self.lifetime, stored.savedAt <= now.addingTimeInterval(60) else {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
+        return stored
+    }
+
+    func save(_ stored: StoredReach) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(stored) { try? data.write(to: url(for: stored.key), options: .atomic) }
     }
 }
 
@@ -1030,7 +1164,6 @@ actor TransitReachService {
         supportDirectory: supportDirectory
     )
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "transit")
-    private static let cacheLifetime: TimeInterval = 600
     /// Helper processes running at once (see `fetch`).
     private static let helpersAtOnce = 20
     private static let mintPrefix = "eta."
@@ -1042,7 +1175,9 @@ actor TransitReachService {
     private let ledger: LedgerStore
     private var pool: [EtaHelper]
     private var prewarmTask: Task<PrewarmReport, Never>?
-    private var cache: [GeoPoint: (date: Date, reach: TransitReach)] = [:]
+    /// Complete results by cache key (see ReachDiskCache), also on disk.
+    private var cache: [String: (date: Date, reach: TransitReach)] = [:]
+    private let diskCache: ReachDiskCache
     /// Set by the probe to measure at another departure time.
     private var departureOverride: Date?
 
@@ -1056,6 +1191,7 @@ actor TransitReachService {
         mintDirectory = supportDirectory.appendingPathComponent("helpers")
         try? FileManager.default.createDirectory(at: mintDirectory, withIntermediateDirectories: true)
         ledger = LedgerStore(url: supportDirectory.appendingPathComponent("quota-ledger.json"))
+        diskCache = ReachDiskCache(directory: supportDirectory.appendingPathComponent("reach-cache"))
         pool = Self.bundled(in: bundledDirectory) + Self.minted(in: mintDirectory)
         // The ledger used to live in UserDefaults (per process, overwritten
         // by whichever instance saved last); it is a shared file now.
@@ -1220,9 +1356,23 @@ actor TransitReachService {
         draw: @Sendable ([IsochroneRing]) async -> Void = { _ in }
     ) async throws -> TransitReach {
         let origin = IsochroneService.rounded(tapped)
-        if let hit = cache[origin], Date().timeIntervalSince(hit.date) < Self.cacheLifetime {
-            Self.log.notice("cache hit transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public)")
-            return hit.reach
+        let fixed = requested ?? departureOverride
+        let departureRule = fixed.map { "at-\(ISO8601DateFormatter().string(from: $0))" } ?? TransitSchedule.rule
+        let cacheKey = ReachDiskCache.key(origin: origin, departureRule: departureRule)
+        // The fallback test (breakBatch) must really ask Apple.
+        if breakBatch == nil {
+            if let hit = cache[cacheKey], Date().timeIntervalSince(hit.date) < ReachDiskCache.lifetime {
+                Self.log.notice("cache hit (memory) transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public)")
+                var reach = hit.reach
+                reach.fromCache = true
+                return reach
+            }
+            if let stored = diskCache.load(cacheKey) {
+                let reach = stored.reach()
+                cache[cacheKey] = (stored.savedAt, reach)
+                Self.log.notice("cache hit (disk) transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) saved \(stored.savedAt, privacy: .public)")
+                return reach
+            }
         }
         guard FileManager.default.isExecutableFile(atPath: bundledDirectory.appendingPathComponent("eta1").path) else {
             throw TransitError.helpersMissing
@@ -1231,7 +1381,7 @@ actor TransitReachService {
         // A tap right after launch waits for the pool to be filled.
         _ = await prewarm()
         let start = Date()
-        let departure = requested ?? departureOverride ?? TransitSchedule.departure(after: start)
+        let departure = fixed ?? TransitSchedule.departure(after: start)
         let grid = TransitGrid(origin: origin)
         var field = TransitField(grid: grid)
         // Far stations are looked up (or read from cache) while round 1 runs.
@@ -1332,8 +1482,15 @@ actor TransitReachService {
         let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
         Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public) cells \(refineSpacing.description, privacy: .public); stations \(stationReport.description, privacy: .public) hits \(hits.count, privacy: .public); round3 \(round3.description, privacy: .public); rings \(summary, privacy: .public)")
         // Only a complete map is kept: a tap that ran short of quota is
-        // asked again next time instead of showing the coarse map for 10 min.
-        if complete { cache[origin] = (Date(), reach) }
+        // asked again next time instead of being kept for a week.
+        if complete {
+            let now = Date()
+            cache[cacheKey] = (now, reach)
+            diskCache.save(StoredReach(
+                key: cacheKey, savedAt: now, origin: origin, reach: reach, field: field,
+                stationMinutes: stationMinutes, overrides: Array(measured.dropFirst(stationMinutes.count))
+            ))
+        }
         return reach
     }
 

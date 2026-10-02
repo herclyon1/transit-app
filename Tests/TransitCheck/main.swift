@@ -195,6 +195,35 @@ check(!covers(withDiscs.first { $0.minutes == 35 }, off) || covers(asHit.rings()
 print("Kyoto Station hit at 33 min: inside the 35-min ring at its own position")
 #endif
 
+// 5d. Result cache on disk: round trip, rule change, expiry.
+let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("chizu-reach-cache-\(getpid())")
+let disk = ReachDiskCache(directory: cacheDir)
+let key = ReachDiskCache.key(origin: umeda, departureRule: TransitSchedule.rule)
+var cachedReach = TransitReach(rings: rings, coarse: RoundStats(points: 400), refine: RoundStats(), round3: RoundStats(),
+                               totalMs: 1234, firstDrawMs: 300, coarseMinutes: [1, 2])
+cachedReach.stationHits = [("Kyoto Station", 29)]
+let farHit = (GeoPoint(latitude: 34.9853, longitude: 135.7583), 29.0)
+let saved = Date()
+disk.save(StoredReach(key: key, savedAt: saved, origin: umeda, reach: cachedReach, field: field, stationMinutes: [farHit], overrides: []))
+let back = disk.load(key)!.reach()
+check(back.fromCache && back.rings.map(\.minutes) == rings.map(\.minutes) && back.rings.map(\.pointCount) == rings.map(\.pointCount), "rings survive the disk")
+let liveRaster = ReachRaster(inner: field, outer: OuterField(grid: grid), stations: [farHit])
+let probes = [GeoPoint(latitude: 34.75, longitude: 135.52), GeoPoint(latitude: 34.66, longitude: 135.45), farHit.0]
+check(probes.allSatisfy { abs(back.raster!.minutes(at: $0) - liveRaster.minutes(at: $0)) < 1e-9 }, "rebuilt field gives the same minutes")
+check(back.stationHits.first?.name == "Kyoto Station" && back.totalMs == 1234, "stats survive the disk")
+let otherRule = ReachDiskCache.key(origin: umeda, departureRule: "at-2026-10-07T01:00:00Z")
+check(otherRule != key && disk.load(otherRule) == nil, "another departure rule misses")
+check(key.hasPrefix(ReachDiskCache.samplingRule + "|"), "the sampling rule version is part of the key")
+check(disk.load(key, now: saved.addingTimeInterval(ReachDiskCache.lifetime - 60)) != nil, "kept for almost a week")
+check(disk.load(key, now: saved.addingTimeInterval(ReachDiskCache.lifetime + 1)) == nil && disk.load(key) == nil, "gone after a week (file removed)")
+// A file whose stored key differs (an older rule hashed to the same name) is not used.
+var stale = StoredReach(key: key, savedAt: saved, origin: umeda, reach: cachedReach, field: field, stationMinutes: [], overrides: [])
+stale.key = "old-rule|" + key
+try! JSONEncoder().encode(stale).write(to: disk.url(for: key))
+check(disk.load(key) == nil, "an entry written under another rule is ignored")
+try? FileManager.default.removeItem(at: cacheDir)
+print("result cache: round trip, rule change, expiry ok")
+
 // 6. Quota ledger.
 // Incomplete taps are not cached: any round short of quota counts.
 var fullRound = RoundStats(points: 10); fullRound.ok = 10

@@ -43,14 +43,14 @@ enum TravelMode: String, CaseIterable, Identifiable, Sendable {
 
 /// A plain latitude/longitude pair, kept free of CoreLocation so the parser
 /// can be compiled and checked from the command line.
-struct GeoPoint: Hashable, Sendable {
+struct GeoPoint: Hashable, Sendable, Codable {
     var latitude: Double
     var longitude: Double
 }
 
 /// One polygon of an isochrone ring: an outer boundary plus optional holes
 /// (areas inside the boundary that cannot be reached in time).
-struct IsochronePolygon: Sendable {
+struct IsochronePolygon: Sendable, Codable {
     var exterior: [GeoPoint]
     var holes: [[GeoPoint]]
 
@@ -59,7 +59,7 @@ struct IsochronePolygon: Sendable {
 
 /// Everything reachable within `minutes`. Valhalla can return a ring as
 /// several disjoint polygons (MultiPolygon), e.g. across a river.
-struct IsochroneRing: Sendable {
+struct IsochroneRing: Sendable, Codable {
     var minutes: Int
     var polygons: [IsochronePolygon]
 
