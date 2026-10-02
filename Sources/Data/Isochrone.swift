@@ -8,7 +8,8 @@ enum TravelMode: String, CaseIterable, Identifiable, Sendable {
 
     var id: Self { self }
 
-    /// Valhalla costing model, or nil when the mode is not wired up yet.
+    /// Valhalla costing model; nil for transit, which comes from Apple's
+    /// MapKit ETAs instead (TransitReachService).
     var costing: String? {
         switch self {
         case .walk: "pedestrian"
@@ -25,7 +26,17 @@ enum TravelMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .walk: [5, 10, 15]
         case .bike: [5, 10, 15, 20, 25]
+        // Transit is contoured every minute from 20 to 35 (TransitField.levels),
+        // not fetched from Valhalla.
         case .transit: []
+        }
+    }
+
+    /// The outermost reach drawn, in minutes.
+    var limitMinutes: Int {
+        switch self {
+        case .walk, .bike: ringMinutes.last ?? 0
+        case .transit: 35
         }
     }
 }

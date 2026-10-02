@@ -1,0 +1,97 @@
+// Command-line check for the transit grid, refinement and contouring.
+// Run: Tests/TransitCheck/run.sh
+import Foundation
+
+func check(_ cond: Bool, _ msg: String) { if !cond { print("FAIL: \(msg)"); exit(1) } }
+
+// 1. Grid: about 400 coarse points inside 15 km, ~1.33 km apart.
+let umeda = GeoPoint(latitude: 34.7025, longitude: 135.4959)
+let grid = TransitGrid(origin: umeda)
+let coarse = grid.coarseQueryNodes
+print("grid spacing \(String(format: "%.3f", TransitGrid.spacingKm)) km, half \(grid.half), fine size \(grid.size), coarse points \(coarse.count)")
+check((380 ... 420).contains(coarse.count), "about 400 coarse points")
+check(coarse.allSatisfy { $0.x % 2 == 0 && $0.y % 2 == 0 }, "coarse nodes on even fine indices")
+let east = grid.coordinate(x: Double(grid.centre + 2), y: Double(grid.centre))
+let dxKm = (east.longitude - umeda.longitude) * 111.32 * cos(umeda.latitude * .pi / 180)
+check(abs(dxKm - TransitGrid.spacingKm) < 1e-9 && east.latitude == umeda.latitude, "one coarse step east is one spacing")
+check(grid.distanceKm(0, grid.centre) > TransitGrid.radiusKm, "border is outside the radius")
+
+// 2. Marching squares on a cone v = r: each level is one CCW disc of radius level.
+let w = 41
+var cone = [Double](repeating: 0, count: w * w)
+for y in 0 ..< w { for x in 0 ..< w { cone[y * w + x] = Double(((x - 20) * (x - 20) + (y - 20) * (y - 20))).squareRoot() } }
+for level in [5.0, 12.5, 19.0] {
+    let polys = MarchingSquares.polygons(values: cone, width: w, height: w, level: level) { GeoPoint(latitude: $1, longitude: $0) }
+    check(polys.count == 1 && polys[0].holes.isEmpty, "cone level \(level): one disc")
+    let loop = polys[0].exterior.map { (x: $0.longitude, y: $0.latitude) }
+    let area = MarchingSquares.signedArea(loop)
+    let ratio = area / (Double.pi * level * level)
+    print("cone level \(level): \(loop.count) vertices, area / pi r^2 = \(String(format: "%.3f", ratio))")
+    check(area > 0 && ratio > 0.95 && ratio < 1.0, "disc area close to pi r^2 and CCW")
+}
+
+// 3. Annulus: low values on a ring, high in the middle -> one polygon with one hole.
+var ring = [Double](repeating: 50, count: w * w)
+for y in 0 ..< w { for x in 0 ..< w {
+    let r = Double(((x - 20) * (x - 20) + (y - 20) * (y - 20))).squareRoot()
+    ring[y * w + x] = abs(r - 10) * 3
+} }
+let annulus = MarchingSquares.polygons(values: ring, width: w, height: w, level: 9) { GeoPoint(latitude: $1, longitude: $0) }
+check(annulus.count == 1 && annulus[0].holes.count == 1, "annulus has one hole")
+let hole = annulus[0].holes[0].map { (x: $0.longitude, y: $0.latitude) }
+check(MarchingSquares.signedArea(hole) < 0, "hole runs clockwise")
+check(MarchingSquares.contains(annulus[0].exterior.map { (x: $0.longitude, y: $0.latitude) }, (x: 20, y: 20)), "hole centre inside the exterior")
+print("annulus: exterior \(annulus[0].exterior.count) vertices, hole \(annulus[0].holes[0].count)")
+
+// 4. Two separate islands, saddle cell between them, and values exactly on the level.
+var islands = [Double](repeating: 40, count: 7 * 7)
+islands[2 * 7 + 2] = 10; islands[4 * 7 + 4] = 10; islands[3 * 7 + 3] = 20 // exactly on level 20
+let two = MarchingSquares.polygons(values: islands, width: 7, height: 7, level: 20) { GeoPoint(latitude: $1, longitude: $0) }
+check(two.count == 2, "two islands stay apart (saddle resolved by the mean)")
+let joined = MarchingSquares.polygons(values: islands, width: 7, height: 7, level: 31) { GeoPoint(latitude: $1, longitude: $0) }
+check(joined.count == 1, "higher level joins them")
+
+// 5. Field: refinement picks straddling cells, contours give 16 nested rings.
+var field = TransitField(grid: grid)
+for (x, y) in coarse { field[x, y] = .minutes(grid.distanceKm(x, y) * 2.4) } // 35 min at ~14.6 km
+let refine = field.refineNodes()
+print("synthetic field: refine nodes \(refine.count)")
+check(!refine.isEmpty && refine.allSatisfy { $0.x % 2 == 1 || $0.y % 2 == 1 }, "refine nodes are new fine nodes")
+let near = refine.filter { grid.distanceKm($0.x, $0.y) < 20 / 2.4 - 1.5 }
+check(near.isEmpty, "cells wholly under 20 minutes are not refined")
+let rings = field.rings()
+check(rings.map(\.minutes) == Array(20 ... 35), "one ring per minute 20...35")
+for r in rings {
+    check(r.polygons.count == 1, "ring \(r.minutes) is one polygon")
+}
+let r20 = rings[0].polygons[0].exterior, r35 = rings[15].polygons[0].exterior
+func meanKm(_ pts: [GeoPoint]) -> Double {
+    pts.map { p in
+        let dy = (p.latitude - umeda.latitude) * 111.32
+        let dx = (p.longitude - umeda.longitude) * 111.32 * cos(umeda.latitude * .pi / 180)
+        return (dx * dx + dy * dy).squareRoot()
+    }.reduce(0, +) / Double(pts.count)
+}
+print("ring 20 mean radius \(String(format: "%.2f", meanKm(r20))) km (expect \(String(format: "%.2f", 20 / 2.4))), ring 35 \(String(format: "%.2f", meanKm(r35))) km (expect \(String(format: "%.2f", 35 / 2.4)))")
+check(abs(meanKm(r20) - 20 / 2.4) < 0.3, "ring 20 at the right distance")
+check(abs(meanKm(r35) - 35 / 2.4) < 0.5, "ring 35 at the right distance")
+// A no-route node inside the 20-minute area punches a dent, not a crash.
+field[grid.centre + 2, grid.centre] = .noRoute
+check(field.rings()[0].polygons[0].holes.count == 1, "a no-route node becomes a hole")
+
+// 6. Quota ledger.
+var ledger = QuotaLedger()
+let t0 = Date()
+ledger.record("a", count: 30, now: t0)
+check(ledger.remaining("a", now: t0) == 20 && ledger.remaining("b", now: t0) == 50, "per-identifier counts")
+check(ledger.remaining("a", now: t0.addingTimeInterval(63)) == 50, "window slides")
+ledger.block("b", seconds: 40, now: t0)
+check(ledger.remaining("b", now: t0.addingTimeInterval(30)) == 0 && ledger.remaining("b", now: t0.addingTimeInterval(42)) == 50, "throttle block until reset")
+let data = try JSONEncoder().encode(ledger)
+check(try JSONDecoder().decode(QuotaLedger.self, from: data).remaining("a", now: t0) == 20, "ledger survives encoding")
+
+// 7. Helper output with nulls decodes.
+let out = try JSONDecoder().decode(HelperOutput.self, from: Data(#"{"identifier":"com.herclyon.chizu.eta1","elapsedMs":800,"results":[{"minutes":12.5},{"minutes":null,"error":"throttled","detail":"quota resets in 26 s","resetSeconds":26},{"minutes":null,"error":"notFound","detail":"no transit route"}]}"#.utf8))
+check(out.results.count == 3 && out.results[0].minutes == 12.5 && out.results[1].resetSeconds == 26 && out.results[2].error == "notFound", "helper output")
+
+print("ALL TRANSIT CHECKS PASSED")

@@ -20,6 +20,8 @@
 		C1A000000000000000000004 /* Isochrone.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Isochrone.swift; sourceTree = "<group>"; };
 		C1A000000000000000000010 /* Chizu.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Chizu.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C1A000000000000000000011 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
+		C1A000000000000000000005 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		C1A000000000000000000006 /* embed-eta-helpers.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "embed-eta-helpers.sh"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -38,6 +40,7 @@
 			children = (
 				C1A000000000000000000011 /* README.md */,
 				C1A000000000000000000301 /* Sources */,
+				C1A000000000000000000306 /* Scripts */,
 				C1A000000000000000000304 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -47,6 +50,7 @@
 			children = (
 				C1A000000000000000000302 /* App */,
 				C1A000000000000000000303 /* Data */,
+				C1A000000000000000000305 /* EtaHelper */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -69,6 +73,22 @@
 			path = Data;
 			sourceTree = "<group>";
 		};
+		C1A000000000000000000305 /* EtaHelper */ = {
+			isa = PBXGroup;
+			children = (
+				C1A000000000000000000005 /* main.swift */,
+			);
+			path = EtaHelper;
+			sourceTree = "<group>";
+		};
+		C1A000000000000000000306 /* Scripts */ = {
+			isa = PBXGroup;
+			children = (
+				C1A000000000000000000006 /* embed-eta-helpers.sh */,
+			);
+			path = Scripts;
+			sourceTree = "<group>";
+		};
 		C1A000000000000000000304 /* Products */ = {
 			isa = PBXGroup;
 			children = (
@@ -87,6 +107,7 @@
 				C1A000000000000000000202 /* Sources */,
 				C1A000000000000000000201 /* Frameworks */,
 				C1A000000000000000000203 /* Resources */,
+				C1A000000000000000000204 /* Embed ETA Helpers */,
 			);
 			buildRules = (
 			);
@@ -138,6 +159,50 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		C1A000000000000000000204 /* Embed ETA Helpers */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 0;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/Sources/EtaHelper/main.swift",
+				"$(SRCROOT)/Scripts/embed-eta-helpers.sh",
+			);
+			name = "Embed ETA Helpers";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta1",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta2",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta3",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta4",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta5",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta6",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta7",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta8",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta9",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta10",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta11",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta12",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta13",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta14",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta15",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta16",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta17",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta18",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta19",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/eta20",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/Scripts/embed-eta-helpers.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		C1A000000000000000000202 /* Sources */ = {
@@ -203,6 +268,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Chizu;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.navigation";
@@ -233,6 +299,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Chizu;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.navigation";
