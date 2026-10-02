@@ -102,6 +102,40 @@ check(clean.count == 1 && clean[0].holes.isEmpty, "minimum drops the island and 
 let kept = MarchingSquares.polygons(values: speck, width: 9, height: 9, level: 20, minArea: 1.5, keep: (x: 2, y: 2)) { GeoPoint(latitude: $1, longitude: $0) }
 check(kept.count == 2, "the piece around the tapped point stays")
 
+// 5c. Outer ring: a field that keeps growing past 15 km contours through
+// the seam without a pinch, and a fast far station stands alone.
+func kmFromOrigin(_ p: GeoPoint) -> Double {
+    let dy = (p.latitude - umeda.latitude) * 111.32
+    let dx = (p.longitude - umeda.longitude) * 111.32 * cos(umeda.latitude * .pi / 180)
+    return (dx * dx + dy * dy).squareRoot()
+}
+var slowMain = TransitField(grid: grid)
+for (x, y) in coarse { slowMain[x, y] = .minutes(grid.distanceKm(x, y) * 1.5) } // 35 min at 23.3 km
+var slowOuter = OuterField(grid: grid)
+for n in slowOuter.coarseQueryNodes { slowOuter[n.i, n.j] = .minutes(slowOuter.distanceKm(i: n.i, j: n.j) * 1.5) }
+print("outer lattice k \(slowOuter.k), coarse outer nodes \(slowOuter.coarseQueryNodes.count), raster \(slowOuter.rasterSize)")
+let slowRings = ReachRaster(inner: slowMain, outer: slowOuter).rings()
+let slow35 = slowRings.first { $0.minutes == 35 }!
+let radii = slow35.polygons[0].exterior.map(kmFromOrigin)
+print("seam check: ring 35 polygons \(slow35.polygons.count), radius min \(String(format: "%.1f", radii.min()!)) max \(String(format: "%.1f", radii.max()!)) km (expect 23.3)")
+check(slow35.polygons.count == 1 && slow35.polygons[0].holes.isEmpty, "one ring 35 across the 15 km seam")
+check(radii.min()! > 21.5 && radii.max()! < 25, "no pinch at the seam")
+
+var fastOuter = OuterField(grid: grid)
+for n in fastOuter.coarseQueryNodes { fastOuter[n.i, n.j] = .minutes(fastOuter.distanceKm(i: n.i, j: n.j) * 2.4) }
+let far = fastOuter.coarseQueryNodes.first { abs(fastOuter.distanceKm(i: $0.i, j: $0.j) - 35) < 2.5 }!
+fastOuter[far.i, far.j] = .minutes(25)
+for (di, dj) in [(2, 0), (-2, 0), (0, 2), (0, -2)] { fastOuter[far.i + di, far.j + dj] = .minutes(40) } // station area
+let farPoint = fastOuter.coordinate(i: far.i, j: far.j)
+let fastRaster = ReachRaster(inner: field, outer: fastOuter)
+let fast35 = fastRaster.rings().first { $0.minutes == 35 }!
+let island = fast35.polygons.filter { MarchingSquares.contains($0.exterior.map { (x: $0.longitude, y: $0.latitude) }, (x: farPoint.longitude, y: farPoint.latitude)) }
+print("far station at \(String(format: "%.1f", kmFromOrigin(farPoint))) km: ring 35 polygons \(fast35.polygons.count), around the station \(island.count), field there \(String(format: "%.1f", fastRaster.minutes(at: farPoint)))")
+check(fast35.polygons.count >= 2 && island.count == 1, "far fast station is its own piece")
+check(abs(fastRaster.minutes(at: farPoint) - 25) < 0.01, "raster value at a node is the node's minutes")
+let refineOuter = fastOuter.refineNodes(inner: field)
+check(!refineOuter.isEmpty && refineOuter.allSatisfy { !fastOuter.insideMainGrid(i: $0.i, j: $0.j) }, "outer refinement stays outside the main grid")
+
 // 6. Quota ledger.
 var ledger = QuotaLedger()
 let t0 = Date()
