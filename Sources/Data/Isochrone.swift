@@ -1,0 +1,272 @@
+import Foundation
+import os
+
+/// How the user travels from the tapped point. Each mode maps to a Valhalla
+/// costing model and the minute rings drawn on the map.
+enum TravelMode: String, CaseIterable, Identifiable, Sendable {
+    case walk, bike, transit
+
+    var id: Self { self }
+
+    /// Valhalla costing model, or nil when the mode is not wired up yet.
+    var costing: String? {
+        switch self {
+        case .walk: "pedestrian"
+        case .bike: "bicycle"
+        case .transit: nil
+        }
+    }
+
+    /// Ring boundaries in minutes, innermost first.
+    /// Walk: 15 minutes. Bike: 25 minutes, used as the equivalent of the
+    /// user's "5 km or 25 minutes" (Valhalla's default cycling speed is
+    /// about 20 km/h, so 25 minutes is the time bound).
+    var ringMinutes: [Int] {
+        switch self {
+        case .walk: [5, 10, 15]
+        case .bike: [5, 10, 15, 20, 25]
+        case .transit: []
+        }
+    }
+}
+
+/// A plain latitude/longitude pair, kept free of CoreLocation so the parser
+/// can be compiled and checked from the command line.
+struct GeoPoint: Hashable, Sendable {
+    var latitude: Double
+    var longitude: Double
+}
+
+/// One polygon of an isochrone ring: an outer boundary plus optional holes
+/// (areas inside the boundary that cannot be reached in time).
+struct IsochronePolygon: Sendable {
+    var exterior: [GeoPoint]
+    var holes: [[GeoPoint]]
+
+    var pointCount: Int { exterior.count + holes.reduce(0) { $0 + $1.count } }
+}
+
+/// Everything reachable within `minutes`. Valhalla can return a ring as
+/// several disjoint polygons (MultiPolygon), e.g. across a river.
+struct IsochroneRing: Sendable {
+    var minutes: Int
+    var polygons: [IsochronePolygon]
+
+    var pointCount: Int { polygons.reduce(0) { $0 + $1.pointCount } }
+}
+
+enum IsochroneError: LocalizedError, Equatable {
+    case offline
+    case timedOut
+    case unreachable
+    case busy
+    case server(code: Int?, message: String)
+    case badResponse
+
+    /// Shown in the app, so written in Chinese for the user.
+    var errorDescription: String? {
+        switch self {
+        case .offline: "Mac 没有联网，连上网后再点一次"
+        case .timedOut: "路线服务响应太慢，稍后再点一次"
+        case .unreachable: "路线服务连不上，稍后再点一次"
+        case .busy: "路线服务现在太忙，稍后再点一次"
+        case let .server(code, _):
+            // 171: "No suitable edges near location" (sea, mountains, etc.).
+            if code == 171 {
+                "这个点附近没有能走的路，换个点再试"
+            } else {
+                "路线服务算不出这个点（错误 \(code.map(String.init) ?? "未知")），换个点再试"
+            }
+        case .badResponse: "路线服务返回的数据读不懂，稍后再点一次"
+        }
+    }
+}
+
+/// Parses Valhalla's isochrone GeoJSON (a FeatureCollection whose features
+/// carry `properties.contour` in minutes and a Polygon or MultiPolygon).
+enum IsochroneParser {
+    private struct FeatureCollection: Decodable {
+        var features: [Feature]
+    }
+
+    private struct Feature: Decodable {
+        var properties: Properties
+        var geometry: Geometry
+    }
+
+    private struct Properties: Decodable {
+        var contour: Double
+    }
+
+    private struct Geometry: Decodable {
+        var type: String
+        var polygons: [[[[Double]]]]
+
+        enum CodingKeys: String, CodingKey { case type, coordinates }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            type = try c.decode(String.self, forKey: .type)
+            switch type {
+            case "Polygon":
+                polygons = [try c.decode([[[Double]]].self, forKey: .coordinates)]
+            case "MultiPolygon":
+                polygons = try c.decode([[[[Double]]]].self, forKey: .coordinates)
+            default:
+                // LineString contours appear only when polygons=false.
+                polygons = []
+            }
+        }
+    }
+
+    /// Returns rings sorted by minutes, innermost first. Features with the
+    /// same contour (should not happen, but cheap to handle) are merged.
+    static func parse(_ data: Data) throws -> [IsochroneRing] {
+        let collection: FeatureCollection
+        do {
+            collection = try JSONDecoder().decode(FeatureCollection.self, from: data)
+        } catch {
+            throw IsochroneError.badResponse
+        }
+        var byMinutes: [Int: [IsochronePolygon]] = [:]
+        for feature in collection.features {
+            let minutes = Int(feature.properties.contour.rounded())
+            let polygons = feature.geometry.polygons.compactMap(polygon(from:))
+            byMinutes[minutes, default: []] += polygons
+        }
+        return byMinutes
+            .map { IsochroneRing(minutes: $0.key, polygons: $0.value) }
+            .filter { !$0.polygons.isEmpty }
+            .sorted { $0.minutes < $1.minutes }
+    }
+
+    /// GeoJSON positions are [longitude, latitude].
+    private static func polygon(from rings: [[[Double]]]) -> IsochronePolygon? {
+        let converted = rings.map { ring in
+            ring.compactMap { pos in
+                pos.count >= 2 ? GeoPoint(latitude: pos[1], longitude: pos[0]) : nil
+            }
+        }
+        guard let exterior = converted.first, exterior.count >= 3 else { return nil }
+        return IsochronePolygon(exterior: exterior, holes: converted.dropFirst().filter { $0.count >= 3 })
+    }
+}
+
+/// Fetches isochrones from the FOSSGIS Valhalla server
+/// (valhalla1.openstreetmap.de), caching by mode and rounded coordinate.
+actor IsochroneService {
+    static let shared = IsochroneService()
+
+    /// The public FOSSGIS server rejects more than 4 contours per request
+    /// ("error_code 152: Exceeded max contours: 4"), so the bike's five
+    /// rings are fetched as two concurrent requests and merged.
+    static let maxContoursPerRequest = 4
+
+    private static let endpoint = URL(string: "https://valhalla1.openstreetmap.de/isochrone")!
+    private static let log = Logger(subsystem: "com.herclyon.chizu", category: "isochrone")
+
+    private let session: URLSession
+    private var cache: [CacheKey: [IsochroneRing]] = [:]
+
+    private struct CacheKey: Hashable {
+        var costing: String
+        var point: GeoPoint
+    }
+
+    init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    /// Rounds to 5 decimals (about 1 m): the request and the cache key use
+    /// the same point, so a repeated tap on the same spot is a cache hit.
+    static func rounded(_ p: GeoPoint) -> GeoPoint {
+        GeoPoint(
+            latitude: (p.latitude * 1e5).rounded() / 1e5,
+            longitude: (p.longitude * 1e5).rounded() / 1e5
+        )
+    }
+
+    /// Splits contours into the fewest requests the server allows, sized
+    /// evenly: 3 rings -> [5,10,15]; 5 rings -> [5,10,15] + [20,25].
+    static func chunked(_ minutes: [Int]) -> [[Int]] {
+        guard !minutes.isEmpty else { return [] }
+        let requests = (minutes.count + maxContoursPerRequest - 1) / maxContoursPerRequest
+        let size = (minutes.count + requests - 1) / requests
+        return stride(from: 0, to: minutes.count, by: size).map {
+            Array(minutes[$0 ..< min($0 + size, minutes.count)])
+        }
+    }
+
+    func rings(for mode: TravelMode, from origin: GeoPoint) async throws -> [IsochroneRing] {
+        guard let costing = mode.costing else { return [] }
+        let point = Self.rounded(origin)
+        let key = CacheKey(costing: costing, point: point)
+        if let cached = cache[key] {
+            Self.log.notice("cache hit \(costing, privacy: .public) at \(point.latitude, privacy: .public),\(point.longitude, privacy: .public)")
+            return cached
+        }
+
+        let start = ContinuousClock.now
+        let chunks = Self.chunked(mode.ringMinutes)
+        let parts = try await withThrowingTaskGroup(of: [IsochroneRing].self) { group in
+            for minutes in chunks {
+                group.addTask { try await self.request(costing: costing, point: point, minutes: minutes) }
+            }
+            var all: [IsochroneRing] = []
+            for try await part in group { all += part }
+            return all
+        }
+        let rings = parts.sorted { $0.minutes < $1.minutes }
+        let elapsed = start.duration(to: .now)
+        let ms = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+
+        let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
+        Self.log.notice("fetched \(costing, privacy: .public) at \(point.latitude, privacy: .public),\(point.longitude, privacy: .public) in \(ms, privacy: .public) ms over \(chunks.count, privacy: .public) request(s): \(summary, privacy: .public)")
+
+        try Task.checkCancellation()
+        cache[key] = rings
+        return rings
+    }
+
+    private nonisolated func request(costing: String, point: GeoPoint, minutes: [Int]) async throws -> [IsochroneRing] {
+        let body: [String: Any] = [
+            "locations": [["lat": point.latitude, "lon": point.longitude]],
+            "costing": costing,
+            "contours": minutes.map { ["time": $0] },
+            "polygons": true,
+        ]
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
+        var components = URLComponents(url: Self.endpoint, resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "json", value: json)]
+
+        var request = URLRequest(url: components.url!, timeoutInterval: 20)
+        request.setValue("Chizu/0.0.1 (com.herclyon.chizu)", forHTTPHeaderField: "User-Agent")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError {
+            switch error.code {
+            case .cancelled: throw CancellationError()
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed: throw IsochroneError.offline
+            case .timedOut: throw IsochroneError.timedOut
+            default:
+                Self.log.error("request failed: \(error.localizedDescription, privacy: .public)")
+                throw IsochroneError.unreachable
+            }
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let detail = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let code = detail?["error_code"] as? Int
+            let message = detail?["error"] as? String ?? String(decoding: data.prefix(200), as: UTF8.self)
+            Self.log.error("HTTP \(status, privacy: .public) error_code \(code ?? -1, privacy: .public): \(message, privacy: .public)")
+            if status == 429 { throw IsochroneError.busy }
+            if status >= 500 { throw IsochroneError.unreachable }
+            throw IsochroneError.server(code: code, message: message)
+        }
+        return try IsochroneParser.parse(data)
+    }
+}
