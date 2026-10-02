@@ -17,7 +17,9 @@ import os
 // ("BurstThrottler", keyed on "app:<identifier>"). The app therefore ships
 // the same small eta-helper executable twenty times under different
 // identifiers (Contents/Helpers/eta1 ... eta20, see
-// Scripts/embed-eta-helpers.sh) and keeps its own per-identifier ledger.
+// Scripts/embed-eta-helpers.sh), signs more copies at run time when a
+// minute's quota runs short (up to 100 identifiers), and keeps its own
+// per-identifier ledger.
 
 // MARK: - Grid
 
@@ -161,13 +163,23 @@ struct TransitField: Sendable {
         return nodes
     }
 
+    /// Pieces and holes smaller than this are dropped: they read as
+    /// speckle, not as reach.
+    static let minPieceKm2 = 1.0
+
     /// One ring per level (20 ... 35), innermost first.
     func rings() -> [IsochroneRing] {
         let n = grid.size
         var values = [Double](repeating: Self.overLimit, count: n * n)
         for y in 0 ..< n { for x in 0 ..< n { values[y * n + x] = value(x, y) } }
+        let cellKm = TransitGrid.spacingKm / 2
+        let minArea = Self.minPieceKm2 / (cellKm * cellKm)
+        let centre = Double(grid.centre)
         return Self.levels.compactMap { level in
-            let polygons = MarchingSquares.polygons(values: values, width: n, height: n, level: Double(level)) { x, y in
+            let polygons = MarchingSquares.polygons(
+                values: values, width: n, height: n, level: Double(level),
+                minArea: minArea, keep: (x: centre, y: centre)
+            ) { x, y in
                 grid.coordinate(x: x, y: y)
             }
             return polygons.isEmpty ? nil : IsochroneRing(minutes: level, polygons: polygons)
@@ -186,8 +198,11 @@ enum MarchingSquares {
 
     /// Edge ids: horizontal edge (x,y)-(x+1,y) is 2*(y*w+x), vertical edge
     /// (x,y)-(x,y+1) is 2*(y*w+x)+1.
+    /// Exteriors and holes smaller than `minArea` (grid units squared) are
+    /// dropped, except an exterior around `keep` (the tapped point).
     static func polygons(
         values raw: [Double], width w: Int, height h: Int, level: Double,
+        minArea: Double = 0, keep: Point? = nil,
         coordinate: (Double, Double) -> GeoPoint
     ) -> [IsochronePolygon] {
         // A value exactly on the level would put an edge point on a corner
@@ -262,8 +277,15 @@ enum MarchingSquares {
             if loop.count >= 3 { loops.append(loop) }
         }
 
-        let exteriors = loops.filter { signedArea($0) > 0 }.sorted { signedArea($0) < signedArea($1) }
-        let holes = loops.filter { signedArea($0) < 0 }
+        let exteriors = loops
+            .filter { signedArea($0) > 0 }
+            .filter { loop in
+                if signedArea(loop) >= minArea { return true }
+                guard let keep else { return false }
+                return contains(loop, keep)
+            }
+            .sorted { signedArea($0) < signedArea($1) }
+        let holes = loops.filter { signedArea($0) <= -minArea && signedArea($0) < 0 }
         var holesOf = [[[Point]]](repeating: [], count: exteriors.count)
         for hole in holes {
             // The smallest exterior around a hole owns it.
@@ -374,10 +396,14 @@ struct RoundStats: Sendable, CustomStringConvertible {
     var skipped = 0
     /// Helper launches.
     var requests = 0
+    /// Identifiers signed during this round because the pool ran short,
+    /// with how long each codesign took.
+    var mintMs: [Int] = []
     var ms = 0
 
     var description: String {
-        "points \(points) ok \(ok) noRoute \(noRoute) failed \(failed) throttled \(throttled) unanswered \(unanswered) skipped \(skipped) helperRuns \(requests) \(ms) ms"
+        let mint = mintMs.isEmpty ? "0" : "\(mintMs.count) (codesign ms min \(mintMs.min()!) max \(mintMs.max()!) sum \(mintMs.reduce(0, +)))"
+        return "points \(points) ok \(ok) noRoute \(noRoute) failed \(failed) throttled \(throttled) unanswered \(unanswered) skipped \(skipped) helperRuns \(requests) newIdentifiers \(mint) \(ms) ms"
     }
 }
 
@@ -397,23 +423,47 @@ struct TransitReach: Sendable {
 // MARK: - Service
 
 #if os(macOS)
-/// Runs the helpers and builds the reach. It launches the bundled helper
-/// executables with Process, so the app only uses it on macOS.
+/// One signed copy of eta-helper; Apple counts its quota by `identifier`.
+struct EtaHelper: Sendable {
+    let identifier: String
+    let url: URL
+}
+
+/// Runs the helpers and builds the reach. It launches helper executables
+/// with Process, so the app only uses it on macOS.
+///
+/// The pool starts with the twenty helpers in the app bundle. When a
+/// request needs more than the pool can still do this minute, the service
+/// copies eta-helper to ~/Library/Application Support/Chizu/helpers and
+/// ad-hoc signs each copy with a fresh identifier
+/// (com.herclyon.chizu.eta.<random>), up to `poolLimit` identifiers in all.
+/// Identifiers whose minute has passed are simply used again.
 actor TransitReachService {
-    static let helperCount = 20
+    static let bundledCount = 20
+    static let poolLimit = 100
     static let shared = TransitReachService(
-        helpersDirectory: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers")
+        bundledDirectory: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers"),
+        mintDirectory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Chizu/helpers")
     )
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "transit")
     private static let ledgerKey = "etaQuotaLedger"
     private static let cacheLifetime: TimeInterval = 600
+    private static let mintPrefix = "eta."
 
-    let helpersDirectory: URL
+    let bundledDirectory: URL
+    let mintDirectory: URL
+    private var pool: [EtaHelper]
     private var ledger: QuotaLedger
     private var cache: [GeoPoint: (date: Date, reach: TransitReach)] = [:]
 
-    init(helpersDirectory: URL) {
-        self.helpersDirectory = helpersDirectory
+    init(bundledDirectory: URL, mintDirectory: URL) {
+        self.bundledDirectory = bundledDirectory
+        self.mintDirectory = mintDirectory
+        pool = (1 ... Self.bundledCount).map {
+            EtaHelper(identifier: "com.herclyon.chizu.eta\($0)", url: bundledDirectory.appendingPathComponent("eta\($0)"))
+        }
+        pool += Self.loadMinted(in: mintDirectory, source: bundledDirectory.appendingPathComponent("eta1"))
         if let data = UserDefaults.standard.data(forKey: Self.ledgerKey),
            let saved = try? JSONDecoder().decode(QuotaLedger.self, from: data) {
             ledger = saved
@@ -422,17 +472,95 @@ actor TransitReachService {
         }
     }
 
+    /// Helpers signed on earlier runs. Copies older than the bundled helper
+    /// (the app was rebuilt since) are deleted; fresh ones replace them on demand.
+    private static func loadMinted(in directory: URL, source: URL) -> [EtaHelper] {
+        let fm = FileManager.default
+        let sourceDate = (try? fm.attributesOfItem(atPath: source.path)[.modificationDate] as? Date) ?? .distantPast
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return [] }
+        var helpers: [EtaHelper] = []
+        for name in names.sorted() where name.hasPrefix(mintPrefix) {
+            let url = directory.appendingPathComponent(name)
+            let date = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? .distantPast
+            if date < sourceDate {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            let tag = name.dropFirst(mintPrefix.count)
+            helpers.append(EtaHelper(identifier: "com.herclyon.chizu.eta.\(tag)", url: url))
+        }
+        return helpers
+    }
+
     private func saveLedger() {
         ledger.prune(now: Date())
         if let data = try? JSONEncoder().encode(ledger) { UserDefaults.standard.set(data, forKey: Self.ledgerKey) }
     }
 
-    nonisolated static func identifier(_ k: Int) -> String { "com.herclyon.chizu.eta\(k)" }
-
-    /// Requests Apple will still take this minute, over all identifiers.
+    /// Requests Apple will still take this minute, over the whole pool.
     func quotaLeft() -> Int {
         let now = Date()
-        return (1 ... Self.helperCount).reduce(0) { $0 + ledger.remaining(Self.identifier($1), now: now) }
+        return pool.reduce(0) { $0 + ledger.remaining($1.identifier, now: now) }
+    }
+
+    var poolSize: Int { pool.count }
+
+    /// Signs new identifiers until the pool can take `needed` more requests
+    /// this minute, or the pool is full. Returns each codesign's duration.
+    private func growPool(toCover needed: Int) async -> [Int] {
+        let short = needed - quotaLeft()
+        guard short > 0 else { return [] }
+        let count = min((short + QuotaLedger.perWindow - 1) / QuotaLedger.perWindow, Self.poolLimit - pool.count)
+        guard count > 0 else { return [] }
+        let source = bundledDirectory.appendingPathComponent("eta1")
+        let directory = mintDirectory
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let minted = await withTaskGroup(of: (EtaHelper?, Int).self) { group in
+            for _ in 0 ..< count {
+                group.addTask { await Self.mint(from: source, into: directory) }
+            }
+            var all: [(EtaHelper?, Int)] = []
+            for await item in group { all.append(item) }
+            return all
+        }
+        let helpers = minted.compactMap(\.0)
+        pool += helpers
+        let failed = minted.count - helpers.count
+        Self.log.notice("signed \(helpers.count, privacy: .public) new helper identifiers (\(failed, privacy: .public) failed); pool \(self.pool.count, privacy: .public)")
+        return minted.map(\.1)
+    }
+
+    /// Copies the helper and ad-hoc signs it with a new identifier.
+    private static func mint(from source: URL, into directory: URL) async -> (EtaHelper?, Int) {
+        let start = Date()
+        let tag = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        let identifier = "com.herclyon.chizu.eta.\(tag)"
+        let url = directory.appendingPathComponent(mintPrefix + tag)
+        let ok: Bool
+        do {
+            try FileManager.default.copyItem(at: source, to: url)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            process.arguments = ["--force", "--sign", "-", "--identifier", identifier, url.path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            ok = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                process.terminationHandler = { continuation.resume(returning: $0.terminationStatus == 0) }
+                do { try process.run() } catch {
+                    process.terminationHandler = nil
+                    continuation.resume(returning: false)
+                }
+            }
+        } catch {
+            ok = false
+        }
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        if !ok {
+            log.error("could not sign \(url.lastPathComponent, privacy: .public)")
+            try? FileManager.default.removeItem(at: url)
+            return (nil, ms)
+        }
+        return (EtaHelper(identifier: identifier, url: url), ms)
     }
 
     /// Fetches the coarse grid, hands its rings to `firstDraw` so the map can
@@ -447,7 +575,7 @@ actor TransitReachService {
             Self.log.notice("cache hit transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public)")
             return hit.reach
         }
-        guard FileManager.default.isExecutableFile(atPath: helpersDirectory.appendingPathComponent("eta1").path) else {
+        guard FileManager.default.isExecutableFile(atPath: bundledDirectory.appendingPathComponent("eta1").path) else {
             throw TransitError.helpersMissing
         }
 
@@ -466,12 +594,15 @@ actor TransitReachService {
         let firstDrawMs = Int(Date().timeIntervalSince(start) * 1000)
         try Task.checkCancellation()
 
-        // Refine only as far as this minute's quota goes; cells left out keep
-        // the coarse interpolation, which is still a complete picture.
+        // Refine as far as the quota goes once the pool has grown to its
+        // limit; cells left out keep the coarse interpolation, which is still
+        // a complete picture.
         let wanted = field.refineNodes()
+        let mintMs = await growPool(toCover: wanted.count)
         let affordable = min(wanted.count, quotaLeft())
         var refine = try await fetch(Array(wanted.prefix(affordable)), into: &field, departure: departure)
         refine.skipped = wanted.count - affordable
+        refine.mintMs = mintMs + refine.mintMs
         try Task.checkCancellation()
 
         let rings = field.rings()
@@ -499,28 +630,29 @@ actor TransitReachService {
         let grid = field.grid
         let originPair = [grid.origin.latitude, grid.origin.longitude]
         let departureText = ISO8601DateFormatter().string(from: departure)
-        let directory = helpersDirectory
         var pending = nodes
 
         while !pending.isEmpty {
+            // Sign new identifiers if the pool cannot take the rest this minute.
+            stats.mintMs += await growPool(toCover: pending.count)
             // Hand out batches to identifiers with quota left, fullest first.
             let now = Date()
             ledger.prune(now: now)
-            let ids = (1 ... Self.helperCount)
-                .map { (k: $0, left: ledger.remaining(Self.identifier($0), now: now)) }
+            let ids = pool
+                .map { (helper: $0, left: ledger.remaining($0.identifier, now: now)) }
                 .filter { $0.left > 0 }
                 .sorted { $0.left > $1.left }
-            var batches: [(k: Int, nodes: [(x: Int, y: Int)])] = []
+            var batches: [(helper: EtaHelper, nodes: [(x: Int, y: Int)])] = []
             for id in ids where !pending.isEmpty {
                 let take = min(id.left, pending.count)
-                batches.append((id.k, Array(pending.prefix(take))))
+                batches.append((id.helper, Array(pending.prefix(take))))
                 pending.removeFirst(take)
-                ledger.record(Self.identifier(id.k), count: take, now: now)
+                ledger.record(id.helper.identifier, count: take, now: now)
             }
             saveLedger()
             if batches.isEmpty { break }
 
-            let outputs = try await withThrowingTaskGroup(of: (Int, [(x: Int, y: Int)], HelperOutput?).self) { group in
+            let outputs = try await withThrowingTaskGroup(of: (EtaHelper, [(x: Int, y: Int)], HelperOutput?).self) { group in
                 for batch in batches {
                     let points = batch.nodes.map { n -> [Double] in
                         let p = grid.coordinate(x: Double(n.x), y: Double(n.y))
@@ -529,21 +661,20 @@ actor TransitReachService {
                     let input = try JSONSerialization.data(withJSONObject: [
                         "origin": originPair, "points": points, "departure": departureText,
                     ] as [String: Any])
-                    let url = directory.appendingPathComponent("eta\(batch.k)")
                     group.addTask {
-                        let output = try await Self.run(helper: url, input: input)
-                        return (batch.k, batch.nodes, output)
+                        let output = try await Self.run(helper: batch.helper.url, input: input)
+                        return (batch.helper, batch.nodes, output)
                     }
                 }
-                var all: [(Int, [(x: Int, y: Int)], HelperOutput?)] = []
+                var all: [(EtaHelper, [(x: Int, y: Int)], HelperOutput?)] = []
                 for try await item in group { all.append(item) }
                 return all
             }
             stats.requests += batches.count
 
-            for (k, batchNodes, output) in outputs {
+            for (helper, batchNodes, output) in outputs {
                 guard let output, output.results.count == batchNodes.count else {
-                    Self.log.error("helper eta\(k, privacy: .public) gave no usable output")
+                    Self.log.error("helper \(helper.url.lastPathComponent, privacy: .public) gave no usable output")
                     stats.failed += batchNodes.count
                     for n in batchNodes { field[n.x, n.y] = .noRoute }
                     continue
@@ -558,7 +689,7 @@ actor TransitReachService {
                         pending.append(n)
                         if !blocked {
                             blocked = true
-                            ledger.block(Self.identifier(k), seconds: r.resetSeconds, now: Date())
+                            ledger.block(helper.identifier, seconds: r.resetSeconds, now: Date())
                         }
                     } else {
                         field[n.x, n.y] = .noRoute

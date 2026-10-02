@@ -79,6 +79,19 @@ check(abs(meanKm(r35) - 35 / 2.4) < 0.5, "ring 35 at the right distance")
 field[grid.centre + 2, grid.centre] = .noRoute
 check(field.rings()[0].polygons[0].holes.count == 1, "a no-route node becomes a hole")
 
+// 5b. Speckle: pieces and holes under the minimum area are dropped, the
+// piece around the kept point stays however small.
+var speck = [Double](repeating: 40, count: 9 * 9)
+speck[2 * 9 + 2] = 10            // lone node: a small island
+for y in 4 ... 7 { for x in 4 ... 7 { speck[y * 9 + x] = 10 } }
+speck[5 * 9 + 5] = 40            // a pin-hole inside the big piece... (one node)
+let all = MarchingSquares.polygons(values: speck, width: 9, height: 9, level: 20) { GeoPoint(latitude: $1, longitude: $0) }
+check(all.count == 2 && all.contains { $0.holes.count == 1 }, "without a minimum: island, piece and hole")
+let clean = MarchingSquares.polygons(values: speck, width: 9, height: 9, level: 20, minArea: 1.5) { GeoPoint(latitude: $1, longitude: $0) }
+check(clean.count == 1 && clean[0].holes.isEmpty, "minimum drops the island and the hole")
+let kept = MarchingSquares.polygons(values: speck, width: 9, height: 9, level: 20, minArea: 1.5, keep: (x: 2, y: 2)) { GeoPoint(latitude: $1, longitude: $0) }
+check(kept.count == 2, "the piece around the tapped point stays")
+
 // 6. Quota ledger.
 var ledger = QuotaLedger()
 let t0 = Date()

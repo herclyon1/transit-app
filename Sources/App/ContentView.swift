@@ -84,7 +84,7 @@ extension TravelMode {
     /// Composite opacity of the area just inside each ring (innermost
     /// first), before stacking. Walking and cycling fade linearly by ring
     /// from 0.45 at the point to 0.12 at the edge. Transit is one solid
-    /// 0.45 up to 20 minutes, then fades by the minute to nothing at 35.
+    /// 0.5 up to 20 minutes, then fades by the minute to 0.12 at 35.
     func fade(for rings: [IsochroneRing]) -> [Double] {
         let inner = 0.45, outer = 0.12
         switch self {
@@ -94,17 +94,34 @@ extension TravelMode {
                 count == 1 ? inner : inner - (inner - outer) * Double(k) / Double(count - 1)
             }
         case .transit:
-            let solid = 20.0, limit = Double(limitMinutes)
+            let solid = 20.0, limit = Double(limitMinutes), near = 0.5, far = 0.12
             return rings.map { ring in
-                let m = Double(ring.minutes)
-                // The band between m-1 and m takes the value at its middle.
-                return m <= solid ? inner : max(0, inner * (limit - (m - 0.5)) / (limit - solid))
+                // The band between m-1 and m takes the value at m.
+                let m = min(Double(ring.minutes), limit)
+                return m <= solid ? near : near - (near - far) * (m - solid) / (limit - solid)
             }
         }
     }
 
-    /// Transit draws sixteen one-minute rings; outlines would show as steps.
-    var strokesRings: Bool { self != .transit }
+    /// Outline of a ring. Walking and cycling outline every ring. Transit's
+    /// sixteen one-minute rings would show as steps, so only two edges get a
+    /// line: a solid one at 35 minutes and a thin dashed one at 20.
+    func ringStroke(minutes: Int) -> RingStroke? {
+        switch self {
+        case .walk, .bike:
+            return RingStroke(opacity: 0.35, width: 1, dash: [])
+        case .transit:
+            if minutes == limitMinutes { return RingStroke(opacity: 0.9, width: 1.5, dash: []) }
+            if minutes == 20 { return RingStroke(opacity: 0.6, width: 1, dash: [4, 3]) }
+            return nil
+        }
+    }
+}
+
+struct RingStroke {
+    let opacity: Double
+    let width: CGFloat
+    let dash: [CGFloat]
 }
 
 /// One filled polygon of the isochrone overlay, ready to draw.
@@ -113,7 +130,7 @@ private struct RingShape: Identifiable {
     let polygon: MKPolygon
     let color: Color
     let opacity: Double
-    let stroked: Bool
+    let stroke: RingStroke?
 }
 
 /// Full-screen Apple map, Explore style by default. With `.realistic`
@@ -146,6 +163,8 @@ struct ContentView: View {
     #if DEBUG
     @State private var lastTransitReach: TransitReach?
     #endif
+    @State private var mapGeneration = 0
+    @State private var launchedWithoutDisplay = false
 
     var body: some View {
         MapReader { proxy in
@@ -154,7 +173,10 @@ struct ContentView: View {
                 ForEach(shapes) { shape in
                     MapPolygon(shape.polygon)
                         .foregroundStyle(shape.color.opacity(shape.opacity))
-                        .stroke(shape.stroked ? shape.color.opacity(0.35) : .clear, lineWidth: 1)
+                        .stroke(
+                            shape.color.opacity(shape.stroke?.opacity ?? 0),
+                            style: StrokeStyle(lineWidth: shape.stroke?.width ?? 0, dash: shape.stroke?.dash ?? [])
+                        )
                         // Above roads, below labels, so street names stay readable.
                         .mapOverlayLevel(level: .aboveRoads)
                 }
@@ -171,6 +193,8 @@ struct ContentView: View {
                 }
             }
         }
+        // A new id builds a fresh map view (see rebuildMapIfLaunchedHeadless).
+        .id(mapGeneration)
         .ignoresSafeArea()
         .overlay(alignment: .topTrailing) {
             Menu {
@@ -210,10 +234,39 @@ struct ContentView: View {
         .onChange(of: travel) {
             if origin != nil { startFetch() }
         }
+        #if os(macOS)
+        .onAppear { launchedWithoutDisplay = Self.activeDisplayCount() == 0 }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+            rebuildMapIfLaunchedHeadless()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            rebuildMapIfLaunchedHeadless()
+        }
+        #endif
         #if DEBUG
         .task { await runProbeIfRequested() }
         #endif
     }
+
+    #if os(macOS)
+    private static func activeDisplayCount() -> UInt32 {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        return count
+    }
+
+    /// Launched while the Mac's display was asleep (no active display),
+    /// MapKit fails to create its display link ("CVDisplayLinkCreateWithCGDisplays
+    /// error -6661 due to invalid display count (0)") and the map stays a
+    /// blank placeholder even after the display wakes. Once a display is
+    /// back, replace the map view with a new one; overlays and camera are
+    /// SwiftUI state and carry over.
+    private func rebuildMapIfLaunchedHeadless() {
+        guard launchedWithoutDisplay, Self.activeDisplayCount() > 0 else { return }
+        launchedWithoutDisplay = false
+        mapGeneration += 1
+    }
+    #endif
 
     /// Ignores selecting a mode that is not wired up yet, even if the
     /// segmented control lets the click through.
@@ -314,7 +367,7 @@ struct ContentView: View {
             for (i, polygon) in ring.polygons.enumerated() {
                 result.append(RingShape(
                     id: "\(ring.minutes)-\(i)", polygon: mkPolygon(polygon),
-                    color: mode.color, opacity: opacity, stroked: mode.strokesRings
+                    color: mode.color, opacity: opacity, stroke: mode.ringStroke(minutes: ring.minutes)
                 ))
             }
         }
@@ -355,9 +408,14 @@ struct ContentView: View {
             travel = .transit
             origin = point
             let quota = await TransitReachService.shared.quotaLeft()
+            let poolBefore = await TransitReachService.shared.poolSize
             startFetch()
             await fetchTask?.value
-            Self.printProbe(point: point, quota: quota, reach: lastTransitReach, error: errorText)
+            let poolAfter = await TransitReachService.shared.poolSize
+            Self.printProbe(
+                point: point, quota: quota, pool: (poolBefore, poolAfter),
+                reach: lastTransitReach, error: errorText
+            )
             return
         }
         #endif
@@ -369,8 +427,10 @@ struct ContentView: View {
         }
     }
 
-    private static func printProbe(point: CLLocationCoordinate2D, quota: Int, reach: TransitReach?, error: String?) {
-        var lines = ["probe transit at \(point.latitude),\(point.longitude) quotaLeftBefore \(quota)"]
+    private static func printProbe(
+        point: CLLocationCoordinate2D, quota: Int, pool: (Int, Int), reach: TransitReach?, error: String?
+    ) {
+        var lines = ["probe transit at \(point.latitude),\(point.longitude) quotaLeftBefore \(quota) identifiers \(pool.0) -> \(pool.1)"]
         if let reach {
             lines.append("round1 grid  \(reach.coarse)")
             lines.append("round2 refine \(reach.refine)")
@@ -383,7 +443,7 @@ struct ContentView: View {
             }
             lines.append("first draw after round 1 at \(reach.firstDrawMs) ms; round 2 ran in the background for \(reach.refine.ms) ms")
             lines.append("total sampled \(sampled) ok \(ok) throttled \(throttled) in \(reach.totalMs) ms")
-            lines.append("rendering: marching squares on the grid, one isochrone per minute 20...35, drawn as nested MapPolygon rings (no stroke), opacity 0.45 to 20 min then fading by minute to 0 at 35")
+            lines.append("rendering: marching squares on the grid, one isochrone per minute 20...35, drawn as nested MapPolygon rings, opacity 0.5 to 20 min then fading by minute to 0.12 at 35; solid 1.5 pt edge at 35, dashed 1 pt edge at 20; pieces and holes under 1 km2 dropped")
             for ring in reach.rings {
                 lines.append("ring \(ring.minutes)min polygons \(ring.polygons.count) vertices \(ring.pointCount)")
             }
