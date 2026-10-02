@@ -405,7 +405,8 @@ struct ContentView: View {
     /// (default: now), so runs can be compared; `-points <file>` (one
     /// "lat lon" per line) prints the contoured field's minutes at each point,
     /// for checking the map against directly queried times; `-dump <file>`
-    /// writes every answered main-grid node ("x y minutes").
+    /// writes every answered main-grid node ("x y minutes"); `-breakBatch
+    /// skip|drop` makes batching fail in the helpers, to test the fallback.
     private func runProbeIfRequested() async {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-probe") else { return }
@@ -420,6 +421,9 @@ struct ContentView: View {
             if let text = option("-at") {
                 guard let date = ISO8601DateFormatter().date(from: text) else { print("probe: expected -at <ISO 8601>"); return }
                 await TransitReachService.shared.setDepartureOverride(date)
+            }
+            if let mode = option("-breakBatch") {
+                await TransitReachService.shared.setBreakBatch(mode)
             }
             var checkPoints: [GeoPoint] = []
             if let path = option("-points") {
@@ -445,8 +449,10 @@ struct ContentView: View {
             startFetch()
             await fetchTask?.value
             let poolAfter = await TransitReachService.shared.poolSize
+            let capacity = await TransitReachService.shared.capacity
+            let batchAfter = await TransitReachService.shared.batchSize
             Self.printProbe(
-                point: point, quota: quota, pool: (poolBefore, poolAfter),
+                point: point, quota: quota, pool: (poolBefore, poolAfter), capacity: capacity, batch: batchAfter,
                 reach: lastTransitReach, error: errorText
             )
             if let path = option("-dump"), let field = lastTransitReach?.field {
@@ -488,7 +494,7 @@ struct ContentView: View {
     }
 
     private static func printProbe(
-        point: CLLocationCoordinate2D, quota: Int, pool: (Int, Int), reach: TransitReach?, error: String?
+        point: CLLocationCoordinate2D, quota: Int, pool: (Int, Int), capacity: Int, batch: Int, reach: TransitReach?, error: String?
     ) {
         var lines = ["probe transit at \(point.latitude),\(point.longitude) quotaLeftBefore \(quota) identifiers \(pool.0) -> \(pool.1)"]
         if let reach {
@@ -518,7 +524,7 @@ struct ContentView: View {
                 lines.append("round1 minutes min \(m[0]) median \(m[m.count / 2]) max \(m[m.count - 1]); <=20: \(m.filter { $0 <= 20 }.count), <=35: \(m.filter { $0 <= 35 }.count) of \(m.count) answered")
             }
             lines.append("first draw after round 1 at \(reach.firstDrawMs) ms; second draw at \(reach.secondDrawMs) ms; final at \(reach.totalMs) ms")
-            lines.append("total sampled \(sampled) ok \(ok) throttled \(throttled) in \(reach.totalMs) ms (one tap may use \(pool.1 * QuotaLedger.perWindow))")
+            lines.append("total sampled \(sampled) ok \(ok) throttled \(throttled) in \(reach.totalMs) ms (one tap may use \(capacity)); Apple requests \(reach.coarse.appleRequests + reach.refine.appleRequests + reach.round3.appleRequests), points answered in batches \(reach.coarse.batched + reach.refine.batched + reach.round3.batched); destinations per request now \(batch)")
             let checks: [(String, Double, Double)] = [
                 ("Kyoto (dispatch point)", 34.9858, 135.7588), ("Takatsuki (dispatch point)", 34.8433, 135.6170),
                 ("Sannomiya (dispatch point)", 34.6901, 135.1955),

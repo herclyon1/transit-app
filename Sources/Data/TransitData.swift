@@ -635,31 +635,59 @@ struct HelperOutput: Decodable, Sendable {
 
     var identifier: String
     var elapsedMs: Int
+    var requests: Int = 0
+    var batched: Int = 0
+    var batchWorks: Bool? = nil
     var results: [Result]
+
+    enum CodingKeys: String, CodingKey { case identifier, elapsedMs, requests, batched, batchWorks, results }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        identifier = try c.decode(String.self, forKey: .identifier)
+        elapsedMs = try c.decode(Int.self, forKey: .elapsedMs)
+        requests = try c.decodeIfPresent(Int.self, forKey: .requests) ?? 0
+        batched = try c.decodeIfPresent(Int.self, forKey: .batched) ?? 0
+        batchWorks = try c.decodeIfPresent(Bool.self, forKey: .batchWorks)
+        results = try c.decode([Result].self, forKey: .results)
+    }
 }
 
-/// Per-identifier request ledger mirroring Apple's limit (50 requests per
-/// 60 s window), persisted so a relaunch within the minute still knows.
+/// Per-identifier request ledger mirroring Apple's limits, persisted so a
+/// relaunch within the window still knows. Apple counts requests (a batched
+/// request with five destinations counts once) per identifier: 50 in 60 s
+/// and 400 in 600 s (geod logs, 10-03).
 struct QuotaLedger: Codable, Sendable {
     static let perWindow = 50
     static let window: TimeInterval = 62 // Apple's 60 s plus a little slack
+    static let perLongWindow = 400
+    static let longWindow: TimeInterval = 602
 
-    var uses: [String: [Date]] = [:]
+    struct Use: Codable, Sendable {
+        var date: Date
+        var count: Int
+    }
+
+    var uses: [String: [Use]] = [:]
     var blockedUntil: [String: Date] = [:]
 
     mutating func prune(now: Date) {
-        uses = uses.mapValues { $0.filter { now.timeIntervalSince($0) < Self.window } }.filter { !$0.value.isEmpty }
+        uses = uses.mapValues { $0.filter { now.timeIntervalSince($0.date) < Self.longWindow } }.filter { !$0.value.isEmpty }
         blockedUntil = blockedUntil.filter { $0.value > now }
     }
 
+    /// Requests this identifier may still make now.
     func remaining(_ id: String, now: Date) -> Int {
         if let until = blockedUntil[id], until > now { return 0 }
-        let used = uses[id, default: []].filter { now.timeIntervalSince($0) < Self.window }.count
-        return max(0, Self.perWindow - used)
+        let mine = uses[id, default: []]
+        let short = mine.filter { now.timeIntervalSince($0.date) < Self.window }.reduce(0) { $0 + $1.count }
+        let long = mine.filter { now.timeIntervalSince($0.date) < Self.longWindow }.reduce(0) { $0 + $1.count }
+        return max(0, min(Self.perWindow - short, Self.perLongWindow - long))
     }
 
     mutating func record(_ id: String, count: Int, now: Date) {
-        uses[id, default: []] += Array(repeating: now, count: count)
+        guard count > 0 else { return }
+        uses[id, default: []].append(Use(date: now, count: count))
     }
 
     /// Apple said no: trust it over our own count until its reset time.
@@ -671,6 +699,7 @@ struct QuotaLedger: Codable, Sendable {
 enum TransitError: LocalizedError, Equatable {
     case helpersMissing
     case quotaUsedUp
+    case partial
     case offline
     case noRoute
 
@@ -679,6 +708,7 @@ enum TransitError: LocalizedError, Equatable {
         switch self {
         case .helpersMissing: "App 里缺少公交查询小程序（Contents/Helpers/eta1…），请用 Xcode 重新编译"
         case .quotaUsedUp: "苹果这一分钟的查询次数用完了，稍后再试"
+        case .partial: "苹果这一分钟的查询次数不够，边界没有补到最细，过一分钟再点一次会更准"
         case .offline: "Mac 没有联网，或连不上苹果地图，连上网后再点一次"
         case .noRoute: "这个点附近查不到公共交通，换个点再试"
         }
@@ -695,6 +725,12 @@ struct RoundStats: Sendable, CustomStringConvertible {
     var throttled = 0
     /// Timed-out or network failures asked once more.
     var retried = 0
+    /// Requests Apple saw (a batched request counts once), and points
+    /// answered as extra destinations of a batched request.
+    var appleRequests = 0
+    var batched = 0
+    /// Batching stopped working during this round.
+    var batchFailed = false
     /// Points left without an answer because the quota ran out.
     var unanswered = 0
     /// Refinement points not asked at all: past what the minute's quota allows.
@@ -704,7 +740,7 @@ struct RoundStats: Sendable, CustomStringConvertible {
     var ms = 0
 
     var description: String {
-        "points \(points) ok \(ok) noRoute \(noRoute) failed \(failed) throttled \(throttled) retried \(retried) unanswered \(unanswered) skipped \(skipped) helperRuns \(requests) \(ms) ms"
+        "points \(points) ok \(ok) noRoute \(noRoute) failed \(failed) throttled \(throttled) retried \(retried) appleRequests \(appleRequests) batched \(batched)\(batchFailed ? " BATCH FAILED" : "") unanswered \(unanswered) skipped \(skipped) helperRuns \(requests) \(ms) ms"
     }
 }
 
@@ -758,6 +794,12 @@ struct TransitReach: Sendable {
     var coarseMinutes: [Double]
     /// Shown under the map when the result is incomplete.
     var warning: String?
+
+    /// False when any round ran short of quota (points left unanswered or
+    /// skipped). Incomplete results are not cached.
+    static func isComplete(coarse: RoundStats, refine: RoundStats, round3: RoundStats) -> Bool {
+        [coarse, refine, round3].allSatisfy { $0.unanswered == 0 && $0.skipped == 0 }
+    }
 }
 
 // MARK: - Shared files
@@ -1034,10 +1076,28 @@ actor TransitReachService {
     }
 
     /// Requests Apple will still take this minute, over the whole pool.
+    /// Points Apple will still answer this minute, over the whole pool
+    /// (requests left x destinations per request).
     func quotaLeft() -> Int {
         let now = Date()
         let current = ledger.read()
-        return pool.reduce(0) { $0 + current.remaining($1.identifier, now: now) }
+        return pool.reduce(0) { $0 + current.remaining($1.identifier, now: now) } * batchSize
+    }
+
+    /// Points one minute of the whole pool covers.
+    var capacity: Int { pool.count * QuotaLedger.perWindow * batchSize }
+
+    /// Destinations per Apple request: 5 while batching works (see
+    /// Sources/EtaHelper/main.swift, EtaBatch), 1 after a helper reports it
+    /// does not.
+    private(set) var batchSize = 5
+    /// Probe only: "skip" or "drop" makes the helpers' batching fail, to
+    /// test the fallback.
+    private var breakBatch: String?
+
+    func setBreakBatch(_ mode: String?) {
+        breakBatch = mode
+        cache = [:]
     }
 
     var poolSize: Int { pool.count }
@@ -1181,7 +1241,7 @@ actor TransitReachService {
 
         // Round 1.
         let coarseNodes = grid.coarseQueryNodes
-        let (coarseResults, coarse) = try await fetch(coarseNodes.map { grid.coordinate(x: Double($0.x), y: Double($0.y)) }, from: origin, departure: departure)
+        let (coarseResults, coarse) = try await fetch(coarseNodes.map { grid.coordinate(x: Double($0.x), y: Double($0.y)) }, from: origin, departure: departure, single: true)
         for (n, r) in zip(coarseNodes, coarseResults) { field[n.x, n.y] = Self.state(r) }
         if coarse.ok == 0 {
             if coarse.unanswered > 0 { throw TransitError.quotaUsedUp }
@@ -1201,15 +1261,17 @@ actor TransitReachService {
         let outer = OuterField(grid: grid)
         let ringCells = field.refineCells()
         let passes = field.refinePasses(cells: ringCells)
-        let capacity = pool.count * QuotaLedger.perWindow
-        var spent = coarse.points
-        let budget2 = max(0, min(quotaLeft(), capacity - spent))
+        // Budgets in points: requests left (this tap's minute and the pool's
+        // ledger) x destinations per request.
+        let tapRequests = pool.count * QuotaLedger.perWindow
+        var spent = coarse.appleRequests
+        let budget2 = max(0, min(quotaLeft(), (tapRequests - spent) * batchSize))
         let stationTake = min(stations.count, budget2)
         let take2 = min(passes[0].count, budget2 - stationTake)
         let round2Points = stations.prefix(stationTake).map(\.point)
             + passes[0].prefix(take2).map { grid.coordinate(x: Double($0.x), y: Double($0.y)) }
         var (round2Results, refine) = try await fetch(round2Points, from: origin, departure: departure)
-        spent += round2Points.count
+        spent += refine.appleRequests
         for (n, r) in zip(passes[0].prefix(take2), round2Results.dropFirst(stationTake)) { field[n.x, n.y] = Self.state(r) }
         var measured: [(GeoPoint, Double)] = []
         var hits: [(station: Station, minutes: Double)] = []
@@ -1232,7 +1294,7 @@ actor TransitReachService {
         // quota for).
         let around = hits.flatMap { raster.neighbours(of: $0.station.point) }
         let fill = Array(passes[0].dropFirst(take2)) + passes.dropFirst().flatMap { $0 }
-        let budget3 = max(0, min(quotaLeft(), capacity - spent))
+        let budget3 = max(0, min(quotaLeft(), (tapRequests - spent) * batchSize))
         let aroundTake = min(around.count, budget3)
         let fillTake = min(fill.count, budget3 - aroundTake)
         let round3Points = Array(around.prefix(aroundTake))
@@ -1251,14 +1313,14 @@ actor TransitReachService {
 
         let rings = Self.withStationDiscs(raster.rings(), hits: hits)
         let totalMs = Int(Date().timeIntervalSince(start) * 1000)
-        let complete = coarse.unanswered == 0
+        let complete = TransitReach.isComplete(coarse: coarse, refine: refine, round3: round3)
         var reach = TransitReach(
             rings: rings, coarse: coarse, refine: refine, round3: round3,
             totalMs: totalMs, firstDrawMs: firstDrawMs,
             coarseMinutes: coarseNodes.compactMap {
                 if case let .minutes(m) = field[$0.x, $0.y] { return m } else { return nil }
             },
-            warning: complete ? nil : TransitError.quotaUsedUp.errorDescription
+            warning: complete ? nil : coarse.unanswered > 0 ? TransitError.quotaUsedUp.errorDescription : TransitError.partial.errorDescription
         )
         reach.stations = stationReport
         reach.stationHits = hits.map { ($0.station.name, $0.minutes) }
@@ -1269,6 +1331,8 @@ actor TransitReachService {
         reach.field = field
         let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
         Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public) cells \(refineSpacing.description, privacy: .public); stations \(stationReport.description, privacy: .public) hits \(hits.count, privacy: .public); round3 \(round3.description, privacy: .public); rings \(summary, privacy: .public)")
+        // Only a complete map is kept: a tap that ran short of quota is
+        // asked again next time instead of showing the coarse map for 10 min.
         if complete { cache[origin] = (Date(), reach) }
         return reach
     }
@@ -1315,7 +1379,11 @@ actor TransitReachService {
     /// Fetches travel times to `points`, spreading them over identifiers
     /// with quota left and retrying throttled points elsewhere. Results are
     /// in input order; nil where the quota ran out first.
-    private func fetch(_ points: [GeoPoint], from origin: GeoPoint, departure: Date) async throws -> ([HelperOutput.Result?], RoundStats) {
+    /// `single`: one destination per request even while batching works.
+    /// More requests in flight answer a small round sooner (10-03, Umeda,
+    /// 400 grid points: 3.1 s one by one, 5.5 s in fives), so round 1 asks
+    /// one by one; the bigger rounds batch to spare the quota.
+    private func fetch(_ points: [GeoPoint], from origin: GeoPoint, departure: Date, single: Bool = false) async throws -> ([HelperOutput.Result?], RoundStats) {
         var stats = RoundStats(points: points.count)
         var results = [HelperOutput.Result?](repeating: nil, count: points.count)
         guard !points.isEmpty else { return (results, stats) }
@@ -1328,60 +1396,84 @@ actor TransitReachService {
         while !pending.isEmpty {
             // Hand out batches to identifiers with quota left, fullest first,
             // reserving them in the shared ledger in one locked step.
+            // Points are spread over at least `helpersAtOnce` helpers, so
+            // none of them carries a long tail.
             let helpers = pool
             let want = pending.count
-            let plan: [(helper: EtaHelper, take: Int)] = ledger.update { ledger in
+            let batch = single ? 1 : batchSize
+            let chunk = max(10, (want + Self.helpersAtOnce - 1) / Self.helpersAtOnce)
+            let plan: [(helper: EtaHelper, take: Int, reserved: Int, allowed: Int)] = ledger.update { ledger in
                 let now = Date()
                 var left = want
-                var plan: [(helper: EtaHelper, take: Int)] = []
+                var plan: [(helper: EtaHelper, take: Int, reserved: Int, allowed: Int)] = []
                 let ids = helpers
                     .map { (helper: $0, left: ledger.remaining($0.identifier, now: now)) }
                     .filter { $0.left > 0 }
                     .sorted { $0.left > $1.left }
                 for id in ids where left > 0 {
-                    let take = min(id.left, left)
-                    plan.append((id.helper, take))
+                    let take = min(id.left * batch, left, chunk)
+                    let reserved = (take + batch - 1) / batch
+                    plan.append((id.helper, take, reserved, id.left))
                     left -= take
-                    ledger.record(id.helper.identifier, count: take, now: now)
+                    ledger.record(id.helper.identifier, count: reserved, now: now)
                 }
                 return plan
             }
-            var batches: [(helper: EtaHelper, indices: [Int])] = []
+            var batches: [(helper: EtaHelper, indices: [Int], reserved: Int, allowed: Int)] = []
             for step in plan {
-                batches.append((step.helper, Array(pending.prefix(step.take))))
+                batches.append((step.helper, Array(pending.prefix(step.take)), step.reserved, step.allowed))
                 pending.removeFirst(step.take)
             }
             if batches.isEmpty { break }
 
-            // At most `helpersAtOnce` run together: Apple answers about 150-190
-            // queries a second however many run (measured 10-03: 16 helpers
-            // x 50 in 4.3 s, 64 x 50 in 16 s), and with 171 at once a third
-            // of them hit the helper's 30 s deadline.
-            let outputs = try await withThrowingTaskGroup(of: (EtaHelper, [Int], HelperOutput?).self) { group in
+            // At most `helpersAtOnce` run together. Apple's answer rate is the
+            // limit, not the helpers: measured 10-03 (Umeda ring points,
+            // batched), 1 helper 76 points a second, 2 helpers 122, 5 149,
+            // 10-40 helpers 169-180; with 171 at once a third of them hit the
+            // helper's 30 s deadline. The rate depends on the origin: 20 x
+            // 250 points ran at 95-180 a second from Umeda, 327-342 from
+            // Kyoto, 430 from Sannomiya.
+            let outputs = try await withThrowingTaskGroup(of: (EtaHelper, [Int], Int, HelperOutput?).self) { group in
                 var queue = batches[...]
-                func input(_ batch: (helper: EtaHelper, indices: [Int])) throws -> Data {
-                    let coords = batch.indices.map { [points[$0].latitude, points[$0].longitude] }
-                    return try JSONSerialization.data(withJSONObject: [
+                func input(_ b: (helper: EtaHelper, indices: [Int], reserved: Int, allowed: Int)) throws -> Data {
+                    let coords = b.indices.map { [points[$0].latitude, points[$0].longitude] }
+                    var json: [String: Any] = [
                         "origin": originPair, "points": coords, "departure": departureText,
-                    ] as [String: Any])
+                        "batch": batch, "maxRequests": b.allowed,
+                    ]
+                    if let breakBatch { json["breakBatch"] = breakBatch }
+                    return try JSONSerialization.data(withJSONObject: json)
                 }
-                while queue.count > batches.count - Self.helpersAtOnce, let batch = queue.popFirst() {
-                    let data = try input(batch)
-                    group.addTask { (batch.helper, batch.indices, try await Self.run(helper: batch.helper.url, input: data)) }
+                func launch(_ b: (helper: EtaHelper, indices: [Int], reserved: Int, allowed: Int)) throws {
+                    let data = try input(b)
+                    group.addTask { (b.helper, b.indices, b.reserved, try await Self.run(helper: b.helper.url, input: data)) }
                 }
-                var all: [(EtaHelper, [Int], HelperOutput?)] = []
+                while queue.count > batches.count - Self.helpersAtOnce, let b = queue.popFirst() { try launch(b) }
+                var all: [(EtaHelper, [Int], Int, HelperOutput?)] = []
                 for try await item in group {
                     all.append(item)
-                    if let batch = queue.popFirst() {
-                        let data = try input(batch)
-                        group.addTask { (batch.helper, batch.indices, try await Self.run(helper: batch.helper.url, input: data)) }
-                    }
+                    if let b = queue.popFirst() { try launch(b) }
                 }
                 return all
             }
             stats.requests += batches.count
 
-            for (helper, indices, output) in outputs {
+            for (helper, indices, reserved, output) in outputs {
+                if let output {
+                    stats.appleRequests += output.requests
+                    stats.batched += output.batched
+                    // Batching fell back to one request a point: book the
+                    // extra requests, and stop batching for this session.
+                    if output.requests > reserved {
+                        let id = helper.identifier, extra = output.requests - reserved
+                        ledger.update { $0.record(id, count: extra, now: Date()) }
+                    }
+                    if batchSize > 1, output.batchWorks == false {
+                        Self.log.error("batched ETA did not work in \(helper.url.lastPathComponent, privacy: .public); one destination per request from now on")
+                        batchSize = 1
+                        stats.batchFailed = true
+                    }
+                }
                 guard let output, output.results.count == indices.count else {
                     Self.log.error("helper \(helper.url.lastPathComponent, privacy: .public) gave no usable output")
                     stats.failed += indices.count
@@ -1396,6 +1488,9 @@ actor TransitReachService {
                     } else if r.error == "timeout" || r.error == "network", retried.insert(i).inserted {
                         // Once more on another identifier; a second miss stands.
                         stats.retried += 1
+                        pending.append(i)
+                    } else if r.error == "retry" {
+                        // Not asked (batching fell back and ran out of requests).
                         pending.append(i)
                     } else if r.error == "throttled" {
                         stats.throttled += 1

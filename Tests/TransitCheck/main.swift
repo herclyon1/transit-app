@@ -196,6 +196,14 @@ print("Kyoto Station hit at 33 min: inside the 35-min ring at its own position")
 #endif
 
 // 6. Quota ledger.
+// Incomplete taps are not cached: any round short of quota counts.
+var fullRound = RoundStats(points: 10); fullRound.ok = 10
+var short = fullRound; short.skipped = 3
+var lost = fullRound; lost.unanswered = 1
+check(TransitReach.isComplete(coarse: fullRound, refine: fullRound, round3: fullRound), "all rounds answered: complete")
+check(!TransitReach.isComplete(coarse: fullRound, refine: short, round3: fullRound) && !TransitReach.isComplete(coarse: fullRound, refine: fullRound, round3: lost)
+      && !TransitReach.isComplete(coarse: lost, refine: fullRound, round3: fullRound), "a round short of quota: incomplete")
+
 var ledger = QuotaLedger()
 let t0 = Date()
 ledger.record("a", count: 30, now: t0)
@@ -205,6 +213,12 @@ ledger.block("b", seconds: 40, now: t0)
 check(ledger.remaining("b", now: t0.addingTimeInterval(30)) == 0 && ledger.remaining("b", now: t0.addingTimeInterval(42)) == 50, "throttle block until reset")
 let data = try JSONEncoder().encode(ledger)
 check(try JSONDecoder().decode(QuotaLedger.self, from: data).remaining("a", now: t0) == 20, "ledger survives encoding")
+// The 600 s window: 400 requests, however they spread over the minutes.
+var long = QuotaLedger()
+for m in 0 ..< 8 { long.record("c", count: 50, now: t0.addingTimeInterval(Double(m) * 63)) }
+let t8 = t0.addingTimeInterval(8 * 63)
+check(long.remaining("c", now: t8) == 0, "400 in 600 s: none left although the last minute is clear")
+check(long.remaining("c", now: t0.addingTimeInterval(603)) == 50, "first minute leaves the 600 s window")
 
 // 7. Helper output with nulls decodes.
 let out = try JSONDecoder().decode(HelperOutput.self, from: Data(#"{"identifier":"com.herclyon.chizu.eta1","elapsedMs":800,"results":[{"minutes":12.5},{"minutes":null,"error":"throttled","detail":"quota resets in 26 s","resetSeconds":26},{"minutes":null,"error":"notFound","detail":"no transit route"}]}"#.utf8))
