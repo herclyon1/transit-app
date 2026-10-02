@@ -399,6 +399,11 @@ struct ContentView: View {
     /// and prints the query counts of both rounds, the total time and each
     /// ring's vertex count to stdout (run the binary inside Chizu.app
     /// directly to see it). Costs ~1400 Apple queries.
+    ///
+    /// Options after the point: `-at <ISO 8601>` fixes the departure time
+    /// (default: now), so runs can be compared; `-points <file>` (one
+    /// "lat lon" per line) prints the contoured field's minutes at each point,
+    /// for checking the map against directly queried times.
     private func runProbeIfRequested() async {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-probe") else { return }
@@ -407,6 +412,21 @@ struct ContentView: View {
             let parts = args[i + 2].split(separator: ",").compactMap { Double($0) }
             guard parts.count == 2 else { print("probe: expected -probe transit <lat,lon>"); return }
             let point = CLLocationCoordinate2D(latitude: parts[0], longitude: parts[1])
+            func option(_ name: String) -> String? {
+                args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+            }
+            if let text = option("-at") {
+                guard let date = ISO8601DateFormatter().date(from: text) else { print("probe: expected -at <ISO 8601>"); return }
+                await TransitReachService.shared.setDepartureOverride(date)
+            }
+            var checkPoints: [GeoPoint] = []
+            if let path = option("-points") {
+                guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { print("probe: cannot read \(path)"); return }
+                checkPoints = text.split(separator: "\n").compactMap { line in
+                    let v = line.split(separator: " ").compactMap { Double($0) }
+                    return v.count == 2 ? GeoPoint(latitude: v[0], longitude: v[1]) : nil
+                }
+            }
             // Wide enough to show the far-station pieces out to ~45 km.
             position = .region(MKCoordinateRegion(center: point, span: MKCoordinateSpan(latitudeDelta: 0.9, longitudeDelta: 0.9)))
             let waitStart = Date()
@@ -427,6 +447,12 @@ struct ContentView: View {
                 point: point, quota: quota, pool: (poolBefore, poolAfter),
                 reach: lastTransitReach, error: errorText
             )
+            if let raster = lastTransitReach?.raster {
+                for p in checkPoints {
+                    print("point \(p.latitude) \(p.longitude) field \(String(format: "%.2f", raster.minutes(at: p)))")
+                }
+                fflush(stdout)
+            }
             return
         }
         #endif
@@ -450,6 +476,11 @@ struct ContentView: View {
     ) {
         var lines = ["probe transit at \(point.latitude),\(point.longitude) quotaLeftBefore \(quota) identifiers \(pool.0) -> \(pool.1)"]
         if let reach {
+            if let d = reach.departure {
+                let f = ISO8601DateFormatter()
+                f.timeZone = TimeZone(identifier: "Asia/Tokyo")
+                lines.append("departure \(f.string(from: d))")
+            }
             lines.append("round1 grid  \(reach.coarse)")
             lines.append("round2 far stations + main-grid edges \(reach.refine)")
             lines.append("round3 nodes around far stations hit \(reach.outerRefine)")

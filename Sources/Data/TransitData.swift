@@ -646,6 +646,8 @@ struct TransitReach: Sendable {
     /// Far stations (15-45 km) reached within 35 minutes, with minutes.
     var stationHits: [(name: String, minutes: Double)] = []
     var totalMs: Int
+    /// Departure time sent to Apple.
+    var departure: Date?
     /// From the start until the coarse picture was handed to the map.
     var firstDrawMs: Int
     var secondDrawMs = 0
@@ -896,6 +898,13 @@ actor TransitReachService {
     private var pool: [EtaHelper]
     private var prewarmTask: Task<PrewarmReport, Never>?
     private var cache: [GeoPoint: (date: Date, reach: TransitReach)] = [:]
+    /// Set by the probe so several runs share one departure time.
+    private var departureOverride: Date?
+
+    func setDepartureOverride(_ date: Date?) {
+        departureOverride = date
+        cache = [:]
+    }
 
     init(bundledDirectory: URL, supportDirectory: URL) {
         self.bundledDirectory = bundledDirectory
@@ -1042,7 +1051,7 @@ actor TransitReachService {
     /// reach edge split 2x2; the final rings are returned. A cache hit skips
     /// `draw`.
     func reach(
-        from tapped: GeoPoint, departure: Date = Date(),
+        from tapped: GeoPoint, departure requested: Date? = nil,
         draw: @Sendable ([IsochroneRing]) async -> Void = { _ in }
     ) async throws -> TransitReach {
         let origin = IsochroneService.rounded(tapped)
@@ -1057,6 +1066,7 @@ actor TransitReachService {
         // A tap right after launch waits for the pool to be filled.
         _ = await prewarm()
         let start = Date()
+        let departure = requested ?? departureOverride ?? start
         let grid = TransitGrid(origin: origin)
         var field = TransitField(grid: grid)
         // Far stations are looked up (or read from cache) while round 1 runs.
@@ -1133,6 +1143,7 @@ actor TransitReachService {
         reach.stations = stationReport
         reach.stationHits = hits.map { ($0.station.name, $0.minutes) }
         reach.secondDrawMs = secondDrawMs
+        reach.departure = departure
         reach.raster = raster
         let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
         Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public); stations \(stationReport.description, privacy: .public) hits \(hits.count, privacy: .public); round3 \(outerRefine.description, privacy: .public); rings \(summary, privacy: .public)")
