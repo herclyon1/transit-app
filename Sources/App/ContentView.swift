@@ -404,7 +404,8 @@ struct ContentView: View {
     /// Options after the point: `-at <ISO 8601>` fixes the departure time
     /// (default: now), so runs can be compared; `-points <file>` (one
     /// "lat lon" per line) prints the contoured field's minutes at each point,
-    /// for checking the map against directly queried times.
+    /// for checking the map against directly queried times; `-dump <file>`
+    /// writes every answered main-grid node ("x y minutes").
     private func runProbeIfRequested() async {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-probe") else { return }
@@ -448,6 +449,20 @@ struct ContentView: View {
                 point: point, quota: quota, pool: (poolBefore, poolAfter),
                 reach: lastTransitReach, error: errorText
             )
+            if let path = option("-dump"), let field = lastTransitReach?.field {
+                // Every answered main-grid node: "x y minutes" (45 = no route).
+                var text = "ratio \(TransitGrid.ratio) size \(field.grid.size) centre \(field.grid.centre)\n"
+                for y in 0 ..< field.grid.size {
+                    for x in 0 ..< field.grid.size {
+                        switch field[x, y] {
+                        case let .minutes(m): text += "\(x) \(y) \(m)\n"
+                        case .noRoute: text += "\(x) \(y) 45\n"
+                        default: break
+                        }
+                    }
+                }
+                try? text.write(toFile: path, atomically: true, encoding: .utf8)
+            }
             if let raster = lastTransitReach?.raster {
                 for p in checkPoints {
                     print("point \(p.latitude) \(p.longitude) field \(String(format: "%.2f", raster.minutes(at: p)))")
@@ -483,21 +498,21 @@ struct ContentView: View {
                 lines.append("departure \(f.string(from: d))")
             }
             lines.append("round1 grid  \(reach.coarse)")
-            lines.append("round2 far stations + main-grid ring cells \(reach.refine)")
+            lines.append("round2 far stations + ring cells at 444 m \(reach.refine)")
             let cells = reach.refineSpacing.values.reduce(0, +)
             let byStep = reach.refineSpacing.keys.sorted().map { step in
                 "\(Int((TransitGrid.fineKm * Double(step) * 1000).rounded())) m: \(reach.refineSpacing[step]!)"
             }.joined(separator: ", ")
             lines.append("round2 ring cells \(cells) measured at \(byStep)")
-            lines.append("round3 nodes around far stations hit \(reach.outerRefine)")
+            lines.append("round3 nodes around far stations hit + ring cells at 222 m \(reach.round3)")
             if let st = reach.stations { lines.append("stations: \(st)") }
             lines.append("far stations within 35 min: \(reach.stationHits.count)")
             for hit in reach.stationHits.sorted(by: { $0.minutes < $1.minutes }) {
                 lines.append("  hit \(hit.name) \(hit.minutes) min")
             }
-            let sampled = reach.coarse.points + reach.refine.points + reach.outerRefine.points
-            let ok = reach.coarse.ok + reach.refine.ok + reach.outerRefine.ok
-            let throttled = reach.coarse.throttled + reach.refine.throttled + reach.outerRefine.throttled
+            let sampled = reach.coarse.points + reach.refine.points + reach.round3.points
+            let ok = reach.coarse.ok + reach.refine.ok + reach.round3.ok
+            let throttled = reach.coarse.throttled + reach.refine.throttled + reach.round3.throttled
             let m = reach.coarseMinutes.sorted()
             if !m.isEmpty {
                 lines.append("round1 minutes min \(m[0]) median \(m[m.count / 2]) max \(m[m.count - 1]); <=20: \(m.filter { $0 <= 20 }.count), <=35: \(m.filter { $0 <= 35 }.count) of \(m.count) answered")

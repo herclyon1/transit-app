@@ -186,17 +186,21 @@ struct TransitField: Sendable {
         return cells.map { ($0.x, $0.y) }
     }
 
-    /// Fine nodes to fetch in the second round, in priority order, since the
-    /// minute's quota may not cover all of them: first the ~0.44 km lattice
-    /// of every cell in `cells`, then the remaining ~0.22 km nodes cell by
-    /// cell. A short quota still refines every ring edge some, the busiest
-    /// cells fully.
+    /// Fine nodes to fetch, in priority order, since the minute's quota may
+    /// not cover all of them: first the ~0.44 km lattice of every cell in
+    /// `cells`, then the remaining ~0.22 km nodes cell by cell. A short
+    /// quota still refines every ring edge some, the busiest cells fully.
     func refineNodes(cells: [(x: Int, y: Int)]? = nil) -> [(x: Int, y: Int)] {
+        refinePasses(cells: cells).flatMap { $0 }
+    }
+
+    /// `refineNodes` split by pass: one list per `TransitGrid.fillSteps`.
+    func refinePasses(cells: [(x: Int, y: Int)]? = nil) -> [[(x: Int, y: Int)]] {
         let r = TransitGrid.ratio
         let cells = cells ?? refineCells()
         var seen = Set<Int>()
-        var nodes: [(x: Int, y: Int)] = []
-        for step in TransitGrid.fillSteps {
+        return TransitGrid.fillSteps.map { step in
+            var nodes: [(x: Int, y: Int)] = []
             for c in cells {
                 for dy in stride(from: 0, through: r, by: step) {
                     for dx in stride(from: 0, through: r, by: step) where !(dx % r == 0 && dy % r == 0) {
@@ -206,8 +210,8 @@ struct TransitField: Sendable {
                     }
                 }
             }
+            return nodes
         }
-        return nodes
     }
 
     /// How finely each cell ended up measured: fine steps between answered
@@ -689,6 +693,8 @@ struct RoundStats: Sendable, CustomStringConvertible {
     var failed = 0
     /// Throttled answers; those points were retried on another identifier.
     var throttled = 0
+    /// Timed-out or network failures asked once more.
+    var retried = 0
     /// Points left without an answer because the quota ran out.
     var unanswered = 0
     /// Refinement points not asked at all: past what the minute's quota allows.
@@ -698,7 +704,7 @@ struct RoundStats: Sendable, CustomStringConvertible {
     var ms = 0
 
     var description: String {
-        "points \(points) ok \(ok) noRoute \(noRoute) failed \(failed) throttled \(throttled) unanswered \(unanswered) skipped \(skipped) helperRuns \(requests) \(ms) ms"
+        "points \(points) ok \(ok) noRoute \(noRoute) failed \(failed) throttled \(throttled) retried \(retried) unanswered \(unanswered) skipped \(skipped) helperRuns \(requests) \(ms) ms"
     }
 }
 
@@ -726,10 +732,11 @@ enum TransitSchedule {
 struct TransitReach: Sendable {
     var rings: [IsochroneRing]
     var coarse: RoundStats
-    /// Round 2: the main grid's ring cells and the far stations, together.
+    /// Round 2: the far stations and the ring cells' ~0.44 km lattice.
     var refine: RoundStats
-    /// Round 3: raster nodes around stations reached within 35 minutes.
-    var outerRefine: RoundStats
+    /// Round 3: raster nodes around stations reached within 35 minutes and
+    /// the ring cells' ~0.22 km fill.
+    var round3: RoundStats
     var stations: StationReport?
     /// Far stations (15-45 km) reached within 35 minutes, with minutes.
     var stationHits: [(name: String, minutes: Double)] = []
@@ -745,6 +752,8 @@ struct TransitReach: Sendable {
     var secondDrawMs = 0
     /// The contoured field, for checks such as "is Kyoto inside 35 minutes".
     var raster: ReachRaster?
+    /// The main grid's answers, for the probe's -dump.
+    var field: TransitField?
     /// Answered coarse-grid minutes, for the probe's summary.
     var coarseMinutes: [Double]
     /// Shown under the map when the result is incomplete.
@@ -980,8 +989,8 @@ actor TransitReachService {
     )
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "transit")
     private static let cacheLifetime: TimeInterval = 600
-    /// Queries kept back from round 2 for round 3 (4 per far station hit).
-    private static let round3Reserve = 100
+    /// Helper processes running at once (see `fetch`).
+    private static let helpersAtOnce = 20
     private static let mintPrefix = "eta."
     /// codesign runs at once while filling the pool.
     private static let signingWidth = 8
@@ -1139,10 +1148,12 @@ actor TransitReachService {
         return (ok, Int(Date().timeIntervalSince(start) * 1000), url)
     }
 
-    /// Round 1: the main grid; its rings go to `draw` at once. Round 2 (in
-    /// the background): the main grid's edge cells plus the ~4 km outer
-    /// nodes out to 45 km, then `draw` again. Round 3: outer cells on the
-    /// reach edge split 2x2; the final rings are returned. A cache hit skips
+    /// Round 1: the main grid (~1.33 km); its rings go to `draw` at once.
+    /// Round 2 (in the background): the far stations (15-45 km) and the
+    /// ~0.44 km lattice of every cell a ring runs through, then `draw`
+    /// again. Round 3: the nodes around far stations reached in time and
+    /// the ~0.22 km fill of the ring cells; the final rings are returned.
+    /// One tap spends at most one minute of the pool. A cache hit skips
     /// `draw`.
     func reach(
         from tapped: GeoPoint, departure requested: Date? = nil,
@@ -1183,22 +1194,23 @@ actor TransitReachService {
         try Task.checkCancellation()
 
         // Round 2: far stations first (they decide whether far places show
-        // at all), then the main grid's edges, as far as the quota goes.
+        // at all), then the ring cells at ~0.44 km, as far as the quota goes.
+        // A tap spends at most one minute of the whole pool (identifiers x
+        // 50).
         let (stations, stationReport) = await stationsTask
         let outer = OuterField(grid: grid)
         let ringCells = field.refineCells()
-        let innerWanted = field.refineNodes(cells: ringCells)
-        // A tap spends at most one minute of the whole pool (identifiers x
-        // 50), keeping a little for round 3.
+        let passes = field.refinePasses(cells: ringCells)
         let capacity = pool.count * QuotaLedger.perWindow
-        let budget = max(0, min(quotaLeft(), capacity - coarse.points) - Self.round3Reserve)
-        let stationTake = min(stations.count, budget)
-        let innerTake = min(innerWanted.count, budget - stationTake)
+        var spent = coarse.points
+        let budget2 = max(0, min(quotaLeft(), capacity - spent))
+        let stationTake = min(stations.count, budget2)
+        let take2 = min(passes[0].count, budget2 - stationTake)
         let round2Points = stations.prefix(stationTake).map(\.point)
-            + innerWanted.prefix(innerTake).map { grid.coordinate(x: Double($0.x), y: Double($0.y)) }
+            + passes[0].prefix(take2).map { grid.coordinate(x: Double($0.x), y: Double($0.y)) }
         var (round2Results, refine) = try await fetch(round2Points, from: origin, departure: departure)
-        refine.skipped = (stations.count - stationTake) + (innerWanted.count - innerTake)
-        for (n, r) in zip(innerWanted.prefix(innerTake), round2Results.dropFirst(stationTake)) { field[n.x, n.y] = Self.state(r) }
+        spent += round2Points.count
+        for (n, r) in zip(passes[0].prefix(take2), round2Results.dropFirst(stationTake)) { field[n.x, n.y] = Self.state(r) }
         var measured: [(GeoPoint, Double)] = []
         var hits: [(station: Station, minutes: Double)] = []
         for (s, r) in zip(stations.prefix(stationTake), round2Results.prefix(stationTake)) {
@@ -1207,7 +1219,6 @@ actor TransitReachService {
             if m <= Double(TransitField.limitMinutes) { hits.append((s, m)) }
         }
         round2Results = []
-        let refineSpacing = field.spacing(of: ringCells)
         try Task.checkCancellation()
         let stationMinutes = measured
         var raster = ReachRaster(inner: field, outer: outer, stations: stationMinutes)
@@ -1215,16 +1226,26 @@ actor TransitReachService {
         let secondDrawMs = Int(Date().timeIntervalSince(start) * 1000)
         try Task.checkCancellation()
 
-        // Round 3: the raster nodes (~0.66 km) around each station reached in
-        // time, so an area served by several stations joins up.
+        // Round 3: the raster nodes ~0.66 km around each station reached in
+        // time (so an area served by several stations joins up), then the
+        // ring cells at ~0.22 km (plus any ~0.44 km nodes round 2 had no
+        // quota for).
         let around = hits.flatMap { raster.neighbours(of: $0.station.point) }
-        let take3 = max(0, min(around.count, quotaLeft(), capacity - coarse.points - round2Points.count))
-        var (round3Results, outerRefine) = try await fetch(Array(around.prefix(take3)), from: origin, departure: departure)
-        outerRefine.skipped = around.count - take3
-        for (p, r) in zip(around.prefix(take3), round3Results) {
+        let fill = Array(passes[0].dropFirst(take2)) + passes.dropFirst().flatMap { $0 }
+        let budget3 = max(0, min(quotaLeft(), capacity - spent))
+        let aroundTake = min(around.count, budget3)
+        let fillTake = min(fill.count, budget3 - aroundTake)
+        let round3Points = Array(around.prefix(aroundTake))
+            + fill.prefix(fillTake).map { grid.coordinate(x: Double($0.x), y: Double($0.y)) }
+        var (round3Results, round3) = try await fetch(round3Points, from: origin, departure: departure)
+        refine.skipped = stations.count - stationTake
+        round3.skipped = (around.count - aroundTake) + (fill.count - fillTake)
+        for (p, r) in zip(around.prefix(aroundTake), round3Results) {
             measured.append((p, r?.minutes ?? TransitField.overLimit))
         }
+        for (n, r) in zip(fill.prefix(fillTake), round3Results.dropFirst(aroundTake)) { field[n.x, n.y] = Self.state(r) }
         round3Results = []
+        let refineSpacing = field.spacing(of: ringCells)
         try Task.checkCancellation()
         raster = ReachRaster(inner: field, outer: outer, overrides: Array(measured.dropFirst(stationMinutes.count)), stations: stationMinutes)
 
@@ -1232,7 +1253,7 @@ actor TransitReachService {
         let totalMs = Int(Date().timeIntervalSince(start) * 1000)
         let complete = coarse.unanswered == 0
         var reach = TransitReach(
-            rings: rings, coarse: coarse, refine: refine, outerRefine: outerRefine,
+            rings: rings, coarse: coarse, refine: refine, round3: round3,
             totalMs: totalMs, firstDrawMs: firstDrawMs,
             coarseMinutes: coarseNodes.compactMap {
                 if case let .minutes(m) = field[$0.x, $0.y] { return m } else { return nil }
@@ -1245,8 +1266,9 @@ actor TransitReachService {
         reach.departure = departure
         reach.refineSpacing = refineSpacing
         reach.raster = raster
+        reach.field = field
         let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
-        Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public) cells \(refineSpacing.description, privacy: .public); stations \(stationReport.description, privacy: .public) hits \(hits.count, privacy: .public); round3 \(outerRefine.description, privacy: .public); rings \(summary, privacy: .public)")
+        Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public) cells \(refineSpacing.description, privacy: .public); stations \(stationReport.description, privacy: .public) hits \(hits.count, privacy: .public); round3 \(round3.description, privacy: .public); rings \(summary, privacy: .public)")
         if complete { cache[origin] = (Date(), reach) }
         return reach
     }
@@ -1281,10 +1303,13 @@ actor TransitReachService {
     }
 
     /// Node state for one fetch result; nil means it was never answered.
+    /// A query that failed (timeout, network) is not "no route": it stays
+    /// unanswered, so a fine node interpolates instead of counting as over
+    /// the limit.
     private static func state(_ r: HelperOutput.Result?) -> NodeState {
         guard let r else { return .unanswered }
         if let m = r.minutes { return .minutes(m) }
-        return .noRoute
+        return r.error == "notFound" ? .noRoute : .unanswered
     }
 
     /// Fetches travel times to `points`, spreading them over identifiers
@@ -1298,6 +1323,7 @@ actor TransitReachService {
         let departureText = ISO8601DateFormatter().string(from: departure)
         let originPair = [origin.latitude, origin.longitude]
         var pending = Array(points.indices)
+        var retried = Set<Int>()
 
         while !pending.isEmpty {
             // Hand out batches to identifiers with quota left, fullest first,
@@ -1327,19 +1353,30 @@ actor TransitReachService {
             }
             if batches.isEmpty { break }
 
+            // At most `helpersAtOnce` run together: Apple answers about 150-190
+            // queries a second however many run (measured 10-03: 16 helpers
+            // x 50 in 4.3 s, 64 x 50 in 16 s), and with 171 at once a third
+            // of them hit the helper's 30 s deadline.
             let outputs = try await withThrowingTaskGroup(of: (EtaHelper, [Int], HelperOutput?).self) { group in
-                for batch in batches {
+                var queue = batches[...]
+                func input(_ batch: (helper: EtaHelper, indices: [Int])) throws -> Data {
                     let coords = batch.indices.map { [points[$0].latitude, points[$0].longitude] }
-                    let input = try JSONSerialization.data(withJSONObject: [
+                    return try JSONSerialization.data(withJSONObject: [
                         "origin": originPair, "points": coords, "departure": departureText,
                     ] as [String: Any])
-                    group.addTask {
-                        let output = try await Self.run(helper: batch.helper.url, input: input)
-                        return (batch.helper, batch.indices, output)
-                    }
+                }
+                while queue.count > batches.count - Self.helpersAtOnce, let batch = queue.popFirst() {
+                    let data = try input(batch)
+                    group.addTask { (batch.helper, batch.indices, try await Self.run(helper: batch.helper.url, input: data)) }
                 }
                 var all: [(EtaHelper, [Int], HelperOutput?)] = []
-                for try await item in group { all.append(item) }
+                for try await item in group {
+                    all.append(item)
+                    if let batch = queue.popFirst() {
+                        let data = try input(batch)
+                        group.addTask { (batch.helper, batch.indices, try await Self.run(helper: batch.helper.url, input: data)) }
+                    }
+                }
                 return all
             }
             stats.requests += batches.count
@@ -1356,6 +1393,10 @@ actor TransitReachService {
                     if r.minutes != nil {
                         results[i] = r
                         stats.ok += 1
+                    } else if r.error == "timeout" || r.error == "network", retried.insert(i).inserted {
+                        // Once more on another identifier; a second miss stands.
+                        stats.retried += 1
+                        pending.append(i)
                     } else if r.error == "throttled" {
                         stats.throttled += 1
                         pending.append(i)
