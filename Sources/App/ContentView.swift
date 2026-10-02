@@ -84,7 +84,7 @@ extension TravelMode {
     /// Composite opacity of the area just inside each ring (innermost
     /// first), before stacking. Walking and cycling fade linearly by ring
     /// from 0.45 at the point to 0.12 at the edge. Transit is one solid
-    /// 0.5 up to 20 minutes, then fades by the minute to 0.12 at 35.
+    /// 0.5 up to 20 minutes, then fades by ring (25, 30, 35) to 0.12.
     func fade(for rings: [IsochroneRing]) -> [Double] {
         let inner = 0.45, outer = 0.12
         switch self {
@@ -96,16 +96,16 @@ extension TravelMode {
         case .transit:
             let solid = 20.0, limit = Double(limitMinutes), near = 0.5, far = 0.12
             return rings.map { ring in
-                // The band between m-1 and m takes the value at m.
+                // The band just inside ring m takes the value at m.
                 let m = min(Double(ring.minutes), limit)
                 return m <= solid ? near : near - (near - far) * (m - solid) / (limit - solid)
             }
         }
     }
 
-    /// Outline of a ring. Walking and cycling outline every ring. Transit's
-    /// sixteen one-minute rings would show as steps, so only two edges get a
-    /// line: a solid one at 35 minutes and a thin dashed one at 20.
+    /// Outline of a ring. Walking and cycling outline every ring. Transit:
+    /// a solid edge at 35 minutes, a thin dashed one at 20 (where the solid
+    /// colour ends), and a thin faint line at 25 and 30 between the bands.
     func ringStroke(minutes: Int) -> RingStroke? {
         switch self {
         case .walk, .bike:
@@ -113,7 +113,7 @@ extension TravelMode {
         case .transit:
             if minutes == limitMinutes { return RingStroke(opacity: 0.9, width: 1.5, dash: []) }
             if minutes == 20 { return RingStroke(opacity: 0.6, width: 1, dash: [4, 3]) }
-            return nil
+            return RingStroke(opacity: 0.4, width: 0.75, dash: [])
         }
     }
 }
@@ -398,7 +398,8 @@ struct ContentView: View {
     /// `Chizu -probe transit <lat,lon>`: clicks that point in transit mode
     /// and prints the query counts of both rounds, the total time and each
     /// ring's vertex count to stdout (run the binary inside Chizu.app
-    /// directly to see it). Costs ~1400 Apple queries.
+    /// directly to see it). Costs up to one minute of the helper pool
+    /// (identifiers x 50 Apple queries).
     ///
     /// Options after the point: `-at <ISO 8601>` fixes the departure time
     /// (default: now), so runs can be compared; `-points <file>` (one
@@ -482,7 +483,12 @@ struct ContentView: View {
                 lines.append("departure \(f.string(from: d))")
             }
             lines.append("round1 grid  \(reach.coarse)")
-            lines.append("round2 far stations + main-grid edges \(reach.refine)")
+            lines.append("round2 far stations + main-grid ring cells \(reach.refine)")
+            let cells = reach.refineSpacing.values.reduce(0, +)
+            let byStep = reach.refineSpacing.keys.sorted().map { step in
+                "\(Int((TransitGrid.fineKm * Double(step) * 1000).rounded())) m: \(reach.refineSpacing[step]!)"
+            }.joined(separator: ", ")
+            lines.append("round2 ring cells \(cells) measured at \(byStep)")
             lines.append("round3 nodes around far stations hit \(reach.outerRefine)")
             if let st = reach.stations { lines.append("stations: \(st)") }
             lines.append("far stations within 35 min: \(reach.stationHits.count)")
@@ -497,7 +503,7 @@ struct ContentView: View {
                 lines.append("round1 minutes min \(m[0]) median \(m[m.count / 2]) max \(m[m.count - 1]); <=20: \(m.filter { $0 <= 20 }.count), <=35: \(m.filter { $0 <= 35 }.count) of \(m.count) answered")
             }
             lines.append("first draw after round 1 at \(reach.firstDrawMs) ms; second draw at \(reach.secondDrawMs) ms; final at \(reach.totalMs) ms")
-            lines.append("total sampled \(sampled) ok \(ok) throttled \(throttled) in \(reach.totalMs) ms")
+            lines.append("total sampled \(sampled) ok \(ok) throttled \(throttled) in \(reach.totalMs) ms (one tap may use \(pool.1 * QuotaLedger.perWindow))")
             let checks: [(String, Double, Double)] = [
                 ("Kyoto (dispatch point)", 34.9858, 135.7588), ("Takatsuki (dispatch point)", 34.8433, 135.6170),
                 ("Sannomiya (dispatch point)", 34.6901, 135.1955),
@@ -510,7 +516,7 @@ struct ContentView: View {
                 let inside = ring?.polygons.contains { Self.polygon($0, contains: p) } ?? false
                 lines.append("check \(name) \(lat),\(lon): field \(String(format: "%.1f", m)) min, inside 35-min ring: \(inside ? "yes" : "no")")
             }
-            lines.append("rendering: marching squares on the grid, one isochrone per minute 20...35, drawn as nested MapPolygon rings, opacity 0.5 to 20 min then fading by minute to 0.12 at 35; solid 1.5 pt edge at 35, dashed 1 pt edge at 20; pieces and holes under 1 km2 dropped except around measured points; measured far stations spread by walking at 80 m/min")
+            lines.append("rendering: marching squares on the grid (\(Int((TransitGrid.fineKm * 1000).rounded())) m), isochrones at \(TransitField.levels.map(String.init).joined(separator: ", ")) min, drawn as nested MapPolygon rings, opacity 0.5 to 20 min then fading by ring to 0.12 at 35; solid 1.5 pt edge at 35, dashed 1 pt edge at 20, thin 0.75 pt lines between; pieces and holes under 1 km2 dropped except around measured points; measured far stations spread by walking at 80 m/min")
             for ring in reach.rings {
                 lines.append("ring \(ring.minutes)min polygons \(ring.polygons.count) vertices \(ring.pointCount)")
             }

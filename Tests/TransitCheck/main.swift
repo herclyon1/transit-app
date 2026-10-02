@@ -20,8 +20,9 @@ let grid = TransitGrid(origin: umeda)
 let coarse = grid.coarseQueryNodes
 print("grid spacing \(String(format: "%.3f", TransitGrid.spacingKm)) km, half \(grid.half), fine size \(grid.size), coarse points \(coarse.count)")
 check((380 ... 420).contains(coarse.count), "about 400 coarse points")
-check(coarse.allSatisfy { $0.x % 2 == 0 && $0.y % 2 == 0 }, "coarse nodes on even fine indices")
-let east = grid.coordinate(x: Double(grid.centre + 2), y: Double(grid.centre))
+let r = TransitGrid.ratio
+check(coarse.allSatisfy { $0.x % r == 0 && $0.y % r == 0 }, "coarse nodes on every ratio-th fine index")
+let east = grid.coordinate(x: Double(grid.centre + r), y: Double(grid.centre))
 let dxKm = (east.longitude - umeda.longitude) * 111.32 * cos(umeda.latitude * .pi / 180)
 check(abs(dxKm - TransitGrid.spacingKm) < 1e-9 && east.latitude == umeda.latitude, "one coarse step east is one spacing")
 check(grid.distanceKm(0, grid.centre) > TransitGrid.radiusKm, "border is outside the radius")
@@ -61,20 +62,51 @@ check(two.count == 2, "two islands stay apart (saddle resolved by the mean)")
 let joined = MarchingSquares.polygons(values: islands, width: 7, height: 7, level: 31) { GeoPoint(latitude: $1, longitude: $0) }
 check(joined.count == 1, "higher level joins them")
 
-// 5. Field: refinement picks straddling cells, contours give 16 nested rings.
+// 5. Field: refinement picks every cell a ring 20...35 runs through,
+// contours give 16 nested rings.
 var field = TransitField(grid: grid)
 for (x, y) in coarse { field[x, y] = .minutes(grid.distanceKm(x, y) * 2.4) } // 35 min at ~14.6 km
-let refine = field.refineNodes()
-print("synthetic field: refine nodes \(refine.count)")
-check(!refine.isEmpty && refine.allSatisfy { $0.x % 2 == 1 || $0.y % 2 == 1 }, "refine nodes are new fine nodes")
-let near = refine.filter { grid.distanceKm($0.x, $0.y) < 20 / 2.4 - 1.5 }
-check(near.isEmpty, "cells wholly under 20 minutes are not refined")
+let ringCells = field.refineCells()
+let refine = field.refineNodes(cells: ringCells)
+print("synthetic field: ring cells \(ringCells.count), refine nodes \(refine.count), fine spacing \(String(format: "%.0f", TransitGrid.fineKm * 1000)) m")
+check(!refine.isEmpty && refine.allSatisfy { !($0.x % r == 0 && $0.y % r == 0) }, "refine nodes are new fine nodes")
+func cornerKm(_ c: (x: Int, y: Int)) -> [Double] {
+    [grid.distanceKm(c.x, c.y), grid.distanceKm(c.x + r, c.y), grid.distanceKm(c.x, c.y + r), grid.distanceKm(c.x + r, c.y + r)]
+}
+check(ringCells.allSatisfy { cornerKm($0).max()! * 2.4 > 20 }, "cells wholly under 20 minutes are not refined")
+check(ringCells.allSatisfy { cornerKm($0).min()! * 2.4 <= 35 }, "cells wholly over 35 minutes are not refined")
+let mid = ringCells.filter { cornerKm($0).allSatisfy { $0 * 2.4 > 20 && $0 * 2.4 <= 35 } }
+check(!mid.isEmpty, "cells crossed only by the 25 or 30 ring are refined too")
+check(ringCells.allSatisfy { c in TransitField.levels.contains { l in cornerKm(c).min()! * 2.4 <= Double(l) && cornerKm(c).max()! * 2.4 > Double(l) } }, "every refined cell has a ring through it")
+// Departure: the next Wednesday 10:00 Tokyo, strictly after now.
+let iso = ISO8601DateFormatter()
+for (now, want) in [("2026-10-03T07:20:00+09:00", "2026-10-07T01:00:00Z"), ("2026-10-07T09:59:00+09:00", "2026-10-07T01:00:00Z"),
+                    ("2026-10-07T10:00:00+09:00", "2026-10-14T01:00:00Z"), ("2026-10-06T23:59:00Z", "2026-10-07T01:00:00Z"), ("2026-10-07T01:30:00Z", "2026-10-14T01:00:00Z")] {
+    check(iso.string(from: TransitSchedule.departure(after: iso.date(from: now)!)) == want, "departure after \(now) is \(want)")
+}
+check(Set(refine.map { grid.index($0.x, $0.y) }).count == refine.count, "no node asked twice")
+// Priority: the ~0.44 km lattice of every cell comes before any ~0.22 km node.
+let firstOdd = refine.firstIndex { $0.x % 2 == 1 || $0.y % 2 == 1 }!
+check(refine[..<firstOdd].allSatisfy { $0.x % 2 == 0 && $0.y % 2 == 0 } && refine[firstOdd...].allSatisfy { $0.x % 2 == 1 || $0.y % 2 == 1 }, "0.44 km pass first")
+// Only the 0.44 km pass answered: odd nodes interpolate from 0.44 km cells.
+var half = field
+for n in refine[..<firstOdd] { half[n.x, n.y] = .minutes(grid.distanceKm(n.x, n.y) * 2.4 + 3) }
+let probe = refine[firstOdd]
+let ax = probe.x - probe.x % 2, ay = probe.y - probe.y % 2
+func hv(_ x: Int, _ y: Int) -> Double { if case let .minutes(m) = half[x, y] { return m }; return -1 }
+let expect = (hv(ax, ay) * Double(ax + 2 - probe.x) + hv(ax + 2, ay) * Double(probe.x - ax)) / 2 * Double(ay + 2 - probe.y) / 2
+    + (hv(ax, ay + 2) * Double(ax + 2 - probe.x) + hv(ax + 2, ay + 2) * Double(probe.x - ax)) / 2 * Double(probe.y - ay) / 2
+check(abs(half.value(probe.x, probe.y) - expect) < 1e-9, "unasked fine node uses the answered 0.44 km cell")
+check(half.spacing(of: ringCells) == [2: ringCells.count], "spacing: all ring cells at 0.44 km")
+var full = half
+for n in refine[firstOdd...] { full[n.x, n.y] = .noRoute }
+check(full.spacing(of: ringCells) == [1: ringCells.count] && field.spacing(of: ringCells) == [r: ringCells.count], "spacing: 0.22 km when complete, coarse when nothing came")
 let rings = field.rings()
-check(rings.map(\.minutes) == Array(20 ... 35), "one ring per minute 20...35")
+check(rings.map(\.minutes) == [20, 25, 30, 35], "rings at 20, 25, 30, 35")
 for r in rings {
     check(r.polygons.count == 1, "ring \(r.minutes) is one polygon")
 }
-let r20 = rings[0].polygons[0].exterior, r35 = rings[15].polygons[0].exterior
+let r20 = rings[0].polygons[0].exterior, r35 = rings[3].polygons[0].exterior
 func meanKm(_ pts: [GeoPoint]) -> Double {
     pts.map { p in
         let dy = (p.latitude - umeda.latitude) * 111.32
@@ -86,7 +118,7 @@ print("ring 20 mean radius \(String(format: "%.2f", meanKm(r20))) km (expect \(S
 check(abs(meanKm(r20) - 20 / 2.4) < 0.3, "ring 20 at the right distance")
 check(abs(meanKm(r35) - 35 / 2.4) < 0.5, "ring 35 at the right distance")
 // A no-route node inside the 20-minute area punches a dent, not a crash.
-field[grid.centre + 2, grid.centre] = .noRoute
+field[grid.centre + r, grid.centre] = .noRoute
 check(field.rings()[0].polygons[0].holes.count == 1, "a no-route node becomes a hole")
 
 // 5b. Speckle: pieces and holes under the minimum area are dropped, the
@@ -114,7 +146,11 @@ for (x, y) in coarse { slowMain[x, y] = .minutes(grid.distanceKm(x, y) * 1.5) } 
 var slowOuter = OuterField(grid: grid)
 for n in slowOuter.coarseQueryNodes { slowOuter[n.i, n.j] = .minutes(slowOuter.distanceKm(i: n.i, j: n.j) * 1.5) }
 print("outer lattice k \(slowOuter.k), coarse outer nodes \(slowOuter.coarseQueryNodes.count), raster \(slowOuter.rasterSize)")
-let slowRings = ReachRaster(inner: slowMain, outer: slowOuter).rings()
+let ringsStart = Date()
+let slowRaster = ReachRaster(inner: slowMain, outer: slowOuter)
+let rasterMs = Int(Date().timeIntervalSince(ringsStart) * 1000)
+let slowRings = slowRaster.rings()
+print("raster \(slowRaster.size)x\(slowRaster.size) built in \(rasterMs) ms, \(TransitField.levels.count) rings in \(Int(Date().timeIntervalSince(ringsStart) * 1000) - rasterMs) ms (unoptimized build)")
 let slow35 = slowRings.first { $0.minutes == 35 }!
 let radii = slow35.polygons[0].exterior.map(kmFromOrigin)
 print("seam check: ring 35 polygons \(slow35.polygons.count), radius min \(String(format: "%.1f", radii.min()!)) max \(String(format: "%.1f", radii.max()!)) km (expect 23.3)")
@@ -144,16 +180,16 @@ check(abs(withStation.minutes(at: station) - 33) < 8, "station minutes land on t
 check(ReachRaster(inner: field, outer: bare).rings().first { $0.minutes == 35 }!.polygons.count == 1, "without it, nothing far")
 #if os(macOS)
 // As a station hit, the raster alone may miss the exact spot (snapped to a
-// node ~0.47 km away); the walking disc puts it back: 35 - 33 = 2 minutes,
-// 160 m around the station, at each level from 34 up.
+// node away); the walking disc puts it back: 35 - 33 = 2 minutes,
+// 160 m around the station, in the 35 ring.
 let kyoto = Station(name: "Kyoto Station", latitude: station.latitude, longitude: station.longitude)
 let asHit = ReachRaster(inner: field, outer: bare, stations: [(station, 33)])
 let withDiscs = TransitReachService.withStationDiscs(asHit.rings(), hits: [(kyoto, 33)])
 func covers(_ ring: IsochroneRing?, _ p: GeoPoint) -> Bool {
     ring?.polygons.contains { MarchingSquares.contains($0.exterior.map { (x: $0.longitude, y: $0.latitude) }, (x: p.longitude, y: p.latitude)) } ?? false
 }
-check(covers(withDiscs.first { $0.minutes == 35 }, station) && covers(withDiscs.first { $0.minutes == 34 }, station), "a far station hit is drawn at its own position")
-check(!covers(withDiscs.first { $0.minutes == 33 }, station), "but not before its own minutes")
+check(covers(withDiscs.first { $0.minutes == 35 }, station), "a far station hit is drawn at its own position")
+check(!covers(withDiscs.first { $0.minutes == 30 }, station), "but not in a ring before its own minutes")
 let off = GeoPoint(latitude: station.latitude + 0.3 / 111.32, longitude: station.longitude) // 300 m north
 check(!covers(withDiscs.first { $0.minutes == 35 }, off) || covers(asHit.rings().first { $0.minutes == 35 }, off), "the disc is only the 2-minute walk")
 print("Kyoto Station hit at 33 min: inside the 35-min ring at its own position")

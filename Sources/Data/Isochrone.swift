@@ -26,7 +26,7 @@ enum TravelMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .walk: [5, 10, 15]
         case .bike: [5, 10, 15, 20, 25]
-        // Transit is contoured every minute from 20 to 35 (TransitField.levels),
+        // Transit is contoured at 20, 25, 30 and 35 minutes (TransitField.levels),
         // not fetched from Valhalla.
         case .transit: []
         }

@@ -7,30 +7,44 @@ import os
 //
 // 1. A regular grid (~400 points, ~1.33 km apart, radius 15 km) is laid
 //    around the tapped point and each point's transit minutes are fetched.
-// 2. The coarse result is drawn at once. Then grid cells whose corners
-//    straddle 20-35 minutes (or have no answer) are split 2x2, the new
-//    points are fetched in the background, and the map is redrawn.
-// 3. Marching squares turns the grid into one isochrone per minute
-//    (20, 21, ... 35), drawn as nested fading rings like walking/cycling.
+// 2. The coarse result is drawn at once. Then every grid cell a ring runs
+//    through (corners straddle 20, 25, 30 or 35 minutes; no answer counts
+//    as over the limit) is
+//    filled in at ~0.22 km (6x6), as far as the minute's quota goes: all
+//    such cells at ~0.44 km first, then ~0.22 km cell by cell. The new
+//    points are fetched in the background and the map is redrawn.
+// 3. Marching squares turns the grid into isochrones at 20, 25, 30 and 35
+//    minutes, drawn as nested fading rings like walking/cycling.
+//
+// Every tap departs at the same weekly time (Wednesday 10:00, Tokyo), so a
+// tap at midnight and one at noon give the same map.
 //
 // Apple throttles ETA requests per code-signing identifier: 50 per 60 s
 // ("BurstThrottler", keyed on "app:<identifier>"). The app therefore ships
 // the same small eta-helper executable twenty times under different
 // identifiers (Contents/Helpers/eta1 ... eta20, see
 // Scripts/embed-eta-helpers.sh), signs 180 more copies in the background at
-// launch (200 identifiers, 10000 requests a minute; a tap costs ~1400, so
-// six taps a minute fit), and keeps a
+// launch (200 identifiers, 10000 requests a minute; one tap may spend all
+// of it), and keeps a
 // per-identifier ledger in a file shared by every running Chizu.
 
 // MARK: - Grid
 
-/// A square grid centred on the origin. Coarse nodes sit at even indices of
-/// a fine grid with half the spacing; the fine grid is what gets contoured.
+/// A square grid centred on the origin. Coarse nodes sit at every
+/// `ratio`-th index of a fine grid; the fine grid is what gets contoured.
 struct TransitGrid: Sendable {
     static let radiusKm = 15.0
     static let targetPoints = 400.0
     /// Spacing that puts about `targetPoints` coarse nodes inside the radius.
     static let spacingKm = (Double.pi * radiusKm * radiusKm / targetPoints).squareRoot()
+    /// Fine steps per coarse step: ~0.22 km fine spacing. Measured from
+    /// Umeda (10-03, 100 points, mean of the four neighbours vs a direct
+    /// query): 800 m apart gives median 4.2 min error, 400 m 2.2, 200 m 1.2.
+    static let ratio = 6
+    /// Coarser fine levels filled in first when the quota is short, finest
+    /// last; each divides the one before.
+    static let fillSteps = [2, 1]
+    static var fineKm: Double { spacingKm / Double(ratio) }
 
     let origin: GeoPoint
     /// Coarse nodes run -half ... half on each axis; the outermost ring is
@@ -47,31 +61,31 @@ struct TransitGrid: Sendable {
     }
 
     /// Nodes per side of the fine grid.
-    var size: Int { 4 * half + 1 }
-    var centre: Int { 2 * half }
+    var size: Int { 2 * half * Self.ratio + 1 }
+    var centre: Int { half * Self.ratio }
 
     func index(_ x: Int, _ y: Int) -> Int { y * size + x }
 
     /// Fine-grid node to coordinate (x grows east, y grows north).
     func coordinate(x: Double, y: Double) -> GeoPoint {
         GeoPoint(
-            latitude: origin.latitude + (y - Double(centre)) / 2 * latStep,
-            longitude: origin.longitude + (x - Double(centre)) / 2 * lonStep
+            latitude: origin.latitude + (y - Double(centre)) / Double(Self.ratio) * latStep,
+            longitude: origin.longitude + (x - Double(centre)) / Double(Self.ratio) * lonStep
         )
     }
 
     /// Distance from the origin in km, for a fine-grid node.
     func distanceKm(_ x: Int, _ y: Int) -> Double {
-        let dx = Double(x - centre) / 2, dy = Double(y - centre) / 2
-        return (dx * dx + dy * dy).squareRoot() * Self.spacingKm
+        let dx = Double(x - centre), dy = Double(y - centre)
+        return (dx * dx + dy * dy).squareRoot() * Self.fineKm
     }
 
     /// Coarse nodes inside the radius, excluding the origin itself
     /// (its travel time is 0 by definition), as fine-grid (x, y).
     var coarseQueryNodes: [(x: Int, y: Int)] {
         var nodes: [(x: Int, y: Int)] = []
-        for y in stride(from: 0, to: size, by: 2) {
-            for x in stride(from: 0, to: size, by: 2) where !(x == centre && y == centre) {
+        for y in stride(from: 0, to: size, by: Self.ratio) {
+            for x in stride(from: 0, to: size, by: Self.ratio) where !(x == centre && y == centre) {
                 if distanceKm(x, y) <= Self.radiusKm { nodes.append((x, y)) }
             }
         }
@@ -97,7 +111,9 @@ struct TransitField: Sendable {
     static let overLimit = 45.0
     static let solidMinutes = 20
     static let limitMinutes = 35
-    static var levels: [Int] { Array(solidMinutes ... limitMinutes) }
+    /// One solid area up to 20 minutes, then a ring every 5 minutes.
+    static let levelStep = 5
+    static var levels: [Int] { Array(stride(from: solidMinutes, through: limitMinutes, by: levelStep)) }
 
     let grid: TransitGrid
     var states: [NodeState]
@@ -118,63 +134,109 @@ struct TransitField: Sendable {
         return Self.overLimit
     }
 
-    /// Value used for contouring. Coarse nodes without an answer count as
-    /// over the limit; fine nodes that were not (successfully) asked are
-    /// interpolated from the coarse corners around them, so an un-refined
-    /// cell contours exactly like the coarse grid would.
-    func value(_ x: Int, _ y: Int) -> Double {
+    /// Contour value of an answered node; nil when it has none yet.
+    /// Coarse nodes always have one (no answer counts as over the limit).
+    private func known(_ x: Int, _ y: Int) -> Double? {
         switch self[x, y] {
         case let .minutes(m): return m
         case .noRoute: return Self.overLimit
         case .unasked, .unanswered:
-            if x % 2 == 0 && y % 2 == 0 { return Self.overLimit }
-            if x % 2 == 1 && y % 2 == 0 { return (coarseValue(x - 1, y) + coarseValue(x + 1, y)) / 2 }
-            if x % 2 == 0 && y % 2 == 1 { return (coarseValue(x, y - 1) + coarseValue(x, y + 1)) / 2 }
-            return (coarseValue(x - 1, y - 1) + coarseValue(x + 1, y - 1) + coarseValue(x - 1, y + 1) + coarseValue(x + 1, y + 1)) / 4
+            return x % TransitGrid.ratio == 0 && y % TransitGrid.ratio == 0 ? Self.overLimit : nil
         }
     }
 
-    /// Fine nodes to fetch in the second round: the five new nodes of every
-    /// coarse cell whose corners straddle the 20-35 minute band (a corner
-    /// with no answer counts as over the limit). The list is in priority
-    /// order, since the minute's quota may not cover all of it: cells on the
-    /// outer edge (straddling 35, or next to a no-answer corner) first, then
-    /// cells on the solid 20-minute edge, then the fading band between.
-    func refineNodes() -> [(x: Int, y: Int)] {
-        var cells: [(x: Int, y: Int, tier: Int, distance: Double)] = []
-        for cy in stride(from: 0, to: grid.size - 1, by: 2) {
-            for cx in stride(from: 0, to: grid.size - 1, by: 2) {
-                let corners = [coarseValue(cx, cy), coarseValue(cx + 2, cy), coarseValue(cx, cy + 2), coarseValue(cx + 2, cy + 2)]
+    /// Cell sizes (in fine steps) tried for interpolation, smallest first.
+    private static let cellSizes = (TransitGrid.fillSteps.filter { $0 > 1 } + [TransitGrid.ratio]).sorted()
+
+    /// Value used for contouring. Coarse nodes without an answer count as
+    /// over the limit. A fine node without an answer is interpolated
+    /// (bilinear) from the smallest aligned cell around it whose corners all
+    /// have answers: a ~0.44 km cell where those were fetched, else the
+    /// coarse cell, so an unrefined cell contours like the coarse grid.
+    func value(_ x: Int, _ y: Int) -> Double {
+        if let v = known(x, y) { return v }
+        let last = grid.size - 1
+        for s in Self.cellSizes {
+            let ax = x - x % s, ay = y - y % s
+            let bx = min(ax + s, last), by = min(ay + s, last)
+            guard let a = known(ax, ay), let b = known(bx, ay), let c = known(ax, by), let d = known(bx, by) else { continue }
+            let u = Double(x - ax) / Double(s), w = Double(y - ay) / Double(s)
+            return a * (1 - u) * (1 - w) + b * u * (1 - w) + c * (1 - u) * w + d * u * w
+        }
+        return Self.overLimit // not reached: coarse corners are always known
+    }
+
+    /// Coarse cells (lower-left fine index) that at least one ring (20, 25,
+    /// 30, 35) runs through, i.e. some level L has a corner <= L and one > L
+    /// (a corner with no answer counts as over the limit). Cells crossed by
+    /// the most rings come first, then the nearest.
+    func refineCells() -> [(x: Int, y: Int)] {
+        let r = TransitGrid.ratio
+        var cells: [(x: Int, y: Int, rings: Int, distance: Double)] = []
+        for cy in stride(from: 0, to: grid.size - 1, by: r) {
+            for cx in stride(from: 0, to: grid.size - 1, by: r) {
+                let corners = [coarseValue(cx, cy), coarseValue(cx + r, cy), coarseValue(cx, cy + r), coarseValue(cx + r, cy + r)]
                 let lo = corners.min()!, hi = corners.max()!
-                guard lo <= Double(Self.limitMinutes), hi >= Double(Self.solidMinutes), lo < hi else { continue }
-                let tier = hi > Double(Self.limitMinutes) ? 0 : lo <= Double(Self.solidMinutes) ? 1 : 2
-                cells.append((cx, cy, tier, grid.distanceKm(cx + 1, cy + 1)))
+                let rings = Self.levels.filter { lo <= Double($0) && Double($0) < hi }.count
+                guard rings > 0 else { continue }
+                cells.append((cx, cy, rings, grid.distanceKm(cx + r / 2, cy + r / 2)))
             }
         }
-        cells.sort { ($0.tier, $0.distance) < ($1.tier, $1.distance) }
+        cells.sort { ($0.rings, -$0.distance) > ($1.rings, -$1.distance) }
+        return cells.map { ($0.x, $0.y) }
+    }
+
+    /// Fine nodes to fetch in the second round, in priority order, since the
+    /// minute's quota may not cover all of them: first the ~0.44 km lattice
+    /// of every cell in `cells`, then the remaining ~0.22 km nodes cell by
+    /// cell. A short quota still refines every ring edge some, the busiest
+    /// cells fully.
+    func refineNodes(cells: [(x: Int, y: Int)]? = nil) -> [(x: Int, y: Int)] {
+        let r = TransitGrid.ratio
+        let cells = cells ?? refineCells()
         var seen = Set<Int>()
         var nodes: [(x: Int, y: Int)] = []
-        for c in cells {
-            for (dx, dy) in [(1, 0), (0, 1), (2, 1), (1, 2), (1, 1)] {
-                let x = c.x + dx, y = c.y + dy
-                guard self[x, y] == .unasked, seen.insert(grid.index(x, y)).inserted else { continue }
-                nodes.append((x, y))
+        for step in TransitGrid.fillSteps {
+            for c in cells {
+                for dy in stride(from: 0, through: r, by: step) {
+                    for dx in stride(from: 0, through: r, by: step) where !(dx % r == 0 && dy % r == 0) {
+                        let x = c.x + dx, y = c.y + dy
+                        guard self[x, y] == .unasked, seen.insert(grid.index(x, y)).inserted else { continue }
+                        nodes.append((x, y))
+                    }
+                }
             }
         }
         return nodes
+    }
+
+    /// How finely each cell ended up measured: fine steps between answered
+    /// nodes (1 = ~0.22 km, 2 = ~0.44 km, `ratio` = coarse only) -> cells.
+    func spacing(of cells: [(x: Int, y: Int)]) -> [Int: Int] {
+        let r = TransitGrid.ratio
+        var counts: [Int: Int] = [:]
+        for c in cells {
+            let step = TransitGrid.fillSteps.sorted().first { step in
+                stride(from: 0, through: r, by: step).allSatisfy { dy in
+                    stride(from: 0, through: r, by: step).allSatisfy { dx in known(c.x + dx, c.y + dy) != nil }
+                }
+            } ?? r
+            counts[step, default: 0] += 1
+        }
+        return counts
     }
 
     /// Pieces and holes smaller than this are dropped: they read as
     /// speckle, not as reach.
     static let minPieceKm2 = 1.0
 
-    /// One ring per level (20 ... 35), innermost first, from this grid alone.
+    /// One ring per level (20, 25, 30, 35), innermost first, from this grid alone.
     func rings() -> [IsochroneRing] {
         ReachRaster(inner: self, outer: nil).rings()
     }
 }
 
-/// The geometry beyond the main grid out to 45 km: a lattice every 6 fine
+/// The geometry beyond the main grid out to 45 km: a lattice every 3 coarse
 /// steps (~4 km) with half nodes (~2 km), (4k+1) per side; even indices are
 /// the ~4 km nodes. Far reach comes from stations (see TransitReachService),
 /// whose measurements are laid onto the raster; lattice nodes are not asked
@@ -183,9 +245,9 @@ struct TransitField: Sendable {
 /// 06:01 10-03 from Umeda: 302 asked, 0 within 35 minutes).
 struct OuterField: Sendable {
     static let radiusKm = 45.0
-    /// Fine steps per ~4 km cell, and per refined half cell.
-    static let step = 6
-    static let halfStep = 3
+    /// Fine steps per ~4 km cell (3 coarse steps), and per half cell.
+    static let step = 3 * TransitGrid.ratio
+    static let halfStep = step / 2
 
     let grid: TransitGrid
     /// ~4 km nodes run -k ... k from the origin.
@@ -194,7 +256,7 @@ struct OuterField: Sendable {
 
     init(grid: TransitGrid) {
         self.grid = grid
-        let cellKm = TransitGrid.spacingKm / 2 * Double(Self.step)
+        let cellKm = TransitGrid.fineKm * Double(Self.step)
         k = Int((Self.radiusKm / cellKm).rounded(.up)) + 1
         states = Array(repeating: .unasked, count: (4 * k + 1) * (4 * k + 1))
     }
@@ -211,7 +273,7 @@ struct OuterField: Sendable {
     }
 
     func distanceKm(i: Int, j: Int) -> Double {
-        let d = Double(Self.halfStep) * TransitGrid.spacingKm / 2
+        let d = Double(Self.halfStep) * TransitGrid.fineKm
         let dx = Double(i - 2 * k), dy = Double(j - 2 * k)
         return (dx * dx + dy * dy).squareRoot() * d
     }
@@ -243,7 +305,7 @@ struct OuterField: Sendable {
     }
 
     /// Contour value of every half-lattice node. ~4 km nodes inside the main
-    /// radius sit exactly on main-grid nodes (6 fine steps = 3 main steps)
+    /// radius sit exactly on main-grid nodes (3 coarse steps)
     /// and take their minutes; other nodes without an answer interpolate
     /// from the ~4 km nodes around them, as the main grid does.
     func nodeValues(inner: TransitField) -> [Double] {
@@ -315,7 +377,7 @@ struct ReachRaster: Sendable {
     /// `stations`: measured stations; nodes within walking reach of one get
     /// at most its minutes plus the walk, so a far station shows as an area
     /// that fades with the walk, like the rest of the map. A walk too short
-    /// for the ~0.66 km raster to show is drawn as discs instead
+    /// for the ~0.22 km raster to show is drawn as discs instead
     /// (TransitReachService.withStationDiscs).
     init(inner: TransitField, outer: OuterField?, overrides: [(GeoPoint, Double)] = [], stations: [(GeoPoint, Double)] = []) {
         grid = inner.grid
@@ -332,8 +394,8 @@ struct ReachRaster: Sendable {
         centre = outer.rasterCentre
         let shift = centre - inner.grid.centre
         var main = inner
-        for y in stride(from: 0, to: grid.size, by: 2) {
-            for x in stride(from: 0, to: grid.size, by: 2) where main[x, y] == .unasked {
+        for y in stride(from: 0, to: grid.size, by: TransitGrid.ratio) {
+            for x in stride(from: 0, to: grid.size, by: TransitGrid.ratio) where main[x, y] == .unasked {
                 main[x, y] = .minutes(outer.bilinear(lattice, rx: x + shift, ry: y + shift))
             }
         }
@@ -346,7 +408,7 @@ struct ReachRaster: Sendable {
                     : outer.bilinear(lattice, rx: rx, ry: ry)
             }
         }
-        let stepM = TransitGrid.spacingKm / 2 * 1000
+        let stepM = TransitGrid.fineKm * 1000
         for (p, m) in stations where m < TransitField.overLimit {
             let (x, y) = Self.rasterPosition(of: p, grid: grid, centre: centre)
             let reach = Int(((TransitField.overLimit - m) * Self.walkMetresPerMinute / stepM).rounded(.up))
@@ -376,15 +438,16 @@ struct ReachRaster: Sendable {
     }
 
     static func rasterPosition(of p: GeoPoint, grid: TransitGrid, centre: Int) -> (Double, Double) {
-        ((p.longitude - grid.origin.longitude) / grid.lonStep * 2 + Double(centre),
-         (p.latitude - grid.origin.latitude) / grid.latStep * 2 + Double(centre))
+        ((p.longitude - grid.origin.longitude) / grid.lonStep * Double(TransitGrid.ratio) + Double(centre),
+         (p.latitude - grid.origin.latitude) / grid.latStep * Double(TransitGrid.ratio) + Double(centre))
     }
 
-    /// Raster neighbours (one fine step, ~0.66 km) of the node nearest `p`.
+    /// Raster nodes half a coarse step (~0.66 km) east, west, north and
+    /// south of the node nearest `p`.
     func neighbours(of p: GeoPoint) -> [GeoPoint] {
         let (x, y) = Self.rasterPosition(of: p, grid: grid, centre: centre)
-        let rx = Int(x.rounded()), ry = Int(y.rounded())
-        return [(1, 0), (-1, 0), (0, 1), (0, -1)].map { coordinate(x: Double(rx + $0.0), y: Double(ry + $0.1)) }
+        let rx = Int(x.rounded()), ry = Int(y.rounded()), d = TransitGrid.ratio / 2
+        return [(d, 0), (-d, 0), (0, d), (0, -d)].map { coordinate(x: Double(rx + $0.0), y: Double(ry + $0.1)) }
     }
 
     func coordinate(x: Double, y: Double) -> GeoPoint {
@@ -401,10 +464,10 @@ struct ReachRaster: Sendable {
         return a * (1 - u) * (1 - w) + b * u * (1 - w) + c * (1 - u) * w + d * u * w
     }
 
-    /// One ring per level (20 ... 35), innermost first. Far pieces (an area
+    /// One ring per level (20, 25, 30, 35), innermost first. Far pieces (an area
     /// around a fast line's station) may stand alone.
     func rings() -> [IsochroneRing] {
-        let cellKm = TransitGrid.spacingKm / 2
+        let cellKm = TransitGrid.fineKm
         let minArea = TransitField.minPieceKm2 / (cellKm * cellKm)
         let c = Double(centre)
         return TransitField.levels.compactMap { level in
@@ -442,7 +505,6 @@ enum MarchingSquares {
         // and make segments degenerate; nudge it just outside.
         let values = raw.map { $0 == level ? $0 + 1e-6 : $0 }
         func v(_ x: Int, _ y: Int) -> Double { values[y * w + x] }
-        func inside(_ x: Int, _ y: Int) -> Bool { v(x, y) <= level }
 
         // Point on an edge, in grid units.
         func point(onEdge id: Int) -> Point {
@@ -459,11 +521,16 @@ enum MarchingSquares {
         var next: [Int: Int] = [:]
         for y in 0 ..< h - 1 {
             for x in 0 ..< w - 1 {
+                // Most cells are wholly in or out: decide that without
+                // allocating (the raster has ~220k cells).
+                let i0 = y * w + x
+                let bl = values[i0] <= level, br = values[i0 + 1] <= level
+                let tr = values[i0 + w + 1] <= level, tl = values[i0 + w] <= level
+                if bl == br && br == tr && tr == tl { continue }
                 let c = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)] // bl, br, tr, tl
-                let ins = c.map { inside($0.0, $0.1) }
+                let ins = [bl, br, tr, tl]
                 var code = 0
                 for (k, i) in ins.enumerated() where i { code |= 1 << k }
-                if code == 0 || code == 15 { continue }
                 // Cell edges: 0 bottom (bl-br), 1 right (br-tr), 2 top (tr-tl), 3 left (tl-bl).
                 // Edge k joins corner k and corner k+1.
                 let edge = [2 * (y * w + x), 2 * (y * w + x + 1) + 1, 2 * ((y + 1) * w + x), 2 * (y * w + x) + 1]
@@ -635,10 +702,31 @@ struct RoundStats: Sendable, CustomStringConvertible {
     }
 }
 
+/// The departure time every tap uses. Apple's transit ETA follows the
+/// timetable, so "now" makes a tap at 05:00 count the wait for the first
+/// train and one at midnight find no service. Measured from Umeda (100
+/// points, Wednesday, 12 departures from 06:00 to 23:30): departures from
+/// 10:00 to 16:00 agree with the daytime median within 2.4-3.0 minutes for
+/// nine points in ten; before 09:00 and after 18:00 they drift far more.
+/// So: the next Wednesday 10:00 Tokyo time, rolling forward week by week.
+enum TransitSchedule {
+    static let timeZone = TimeZone(identifier: "Asia/Tokyo")!
+    static let weekday = 4 // Wednesday (Sunday = 1)
+    static let hour = 10
+
+    /// The first Wednesday 10:00 (Tokyo) strictly after `now`.
+    static func departure(after now: Date) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let wanted = DateComponents(hour: hour, minute: 0, second: 0, weekday: weekday)
+        return calendar.nextDate(after: now, matching: wanted, matchingPolicy: .nextTime) ?? now
+    }
+}
+
 struct TransitReach: Sendable {
     var rings: [IsochroneRing]
     var coarse: RoundStats
-    /// Round 2: the main grid's edge cells and the far stations, together.
+    /// Round 2: the main grid's ring cells and the far stations, together.
     var refine: RoundStats
     /// Round 3: raster nodes around stations reached within 35 minutes.
     var outerRefine: RoundStats
@@ -648,6 +736,10 @@ struct TransitReach: Sendable {
     var totalMs: Int
     /// Departure time sent to Apple.
     var departure: Date?
+    /// Round 2's ring cells by how finely they ended up measured (fine
+    /// steps between answered nodes: 1 = ~0.22 km, 2 = ~0.44 km,
+    /// TransitGrid.ratio = coarse only) -> cell count.
+    var refineSpacing: [Int: Int] = [:]
     /// From the start until the coarse picture was handed to the map.
     var firstDrawMs: Int
     var secondDrawMs = 0
@@ -888,6 +980,8 @@ actor TransitReachService {
     )
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "transit")
     private static let cacheLifetime: TimeInterval = 600
+    /// Queries kept back from round 2 for round 3 (4 per far station hit).
+    private static let round3Reserve = 100
     private static let mintPrefix = "eta."
     /// codesign runs at once while filling the pool.
     private static let signingWidth = 8
@@ -898,7 +992,7 @@ actor TransitReachService {
     private var pool: [EtaHelper]
     private var prewarmTask: Task<PrewarmReport, Never>?
     private var cache: [GeoPoint: (date: Date, reach: TransitReach)] = [:]
-    /// Set by the probe so several runs share one departure time.
+    /// Set by the probe to measure at another departure time.
     private var departureOverride: Date?
 
     func setDepartureOverride(_ date: Date?) {
@@ -1066,7 +1160,7 @@ actor TransitReachService {
         // A tap right after launch waits for the pool to be filled.
         _ = await prewarm()
         let start = Date()
-        let departure = requested ?? departureOverride ?? start
+        let departure = requested ?? departureOverride ?? TransitSchedule.departure(after: start)
         let grid = TransitGrid(origin: origin)
         var field = TransitField(grid: grid)
         // Far stations are looked up (or read from cache) while round 1 runs.
@@ -1092,8 +1186,12 @@ actor TransitReachService {
         // at all), then the main grid's edges, as far as the quota goes.
         let (stations, stationReport) = await stationsTask
         let outer = OuterField(grid: grid)
-        let innerWanted = field.refineNodes()
-        let budget = quotaLeft()
+        let ringCells = field.refineCells()
+        let innerWanted = field.refineNodes(cells: ringCells)
+        // A tap spends at most one minute of the whole pool (identifiers x
+        // 50), keeping a little for round 3.
+        let capacity = pool.count * QuotaLedger.perWindow
+        let budget = max(0, min(quotaLeft(), capacity - coarse.points) - Self.round3Reserve)
         let stationTake = min(stations.count, budget)
         let innerTake = min(innerWanted.count, budget - stationTake)
         let round2Points = stations.prefix(stationTake).map(\.point)
@@ -1109,6 +1207,7 @@ actor TransitReachService {
             if m <= Double(TransitField.limitMinutes) { hits.append((s, m)) }
         }
         round2Results = []
+        let refineSpacing = field.spacing(of: ringCells)
         try Task.checkCancellation()
         let stationMinutes = measured
         var raster = ReachRaster(inner: field, outer: outer, stations: stationMinutes)
@@ -1119,7 +1218,7 @@ actor TransitReachService {
         // Round 3: the raster nodes (~0.66 km) around each station reached in
         // time, so an area served by several stations joins up.
         let around = hits.flatMap { raster.neighbours(of: $0.station.point) }
-        let take3 = min(around.count, quotaLeft())
+        let take3 = max(0, min(around.count, quotaLeft(), capacity - coarse.points - round2Points.count))
         var (round3Results, outerRefine) = try await fetch(Array(around.prefix(take3)), from: origin, departure: departure)
         outerRefine.skipped = around.count - take3
         for (p, r) in zip(around.prefix(take3), round3Results) {
@@ -1144,9 +1243,10 @@ actor TransitReachService {
         reach.stationHits = hits.map { ($0.station.name, $0.minutes) }
         reach.secondDrawMs = secondDrawMs
         reach.departure = departure
+        reach.refineSpacing = refineSpacing
         reach.raster = raster
         let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
-        Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public); stations \(stationReport.description, privacy: .public) hits \(hits.count, privacy: .public); round3 \(outerRefine.description, privacy: .public); rings \(summary, privacy: .public)")
+        Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public) cells \(refineSpacing.description, privacy: .public); stations \(stationReport.description, privacy: .public) hits \(hits.count, privacy: .public); round3 \(outerRefine.description, privacy: .public); rings \(summary, privacy: .public)")
         if complete { cache[origin] = (Date(), reach) }
         return reach
     }
