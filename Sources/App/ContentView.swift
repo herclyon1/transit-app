@@ -407,7 +407,8 @@ struct ContentView: View {
             let parts = args[i + 2].split(separator: ",").compactMap { Double($0) }
             guard parts.count == 2 else { print("probe: expected -probe transit <lat,lon>"); return }
             let point = CLLocationCoordinate2D(latitude: parts[0], longitude: parts[1])
-            position = .region(MKCoordinateRegion(center: point, span: MKCoordinateSpan(latitudeDelta: 0.32, longitudeDelta: 0.32)))
+            // Wide enough to show the far-station pieces out to ~45 km.
+            position = .region(MKCoordinateRegion(center: point, span: MKCoordinateSpan(latitudeDelta: 0.9, longitudeDelta: 0.9)))
             travel = .transit
             origin = point
             let prewarm = await TransitReachService.shared.prewarm()
@@ -445,9 +446,13 @@ struct ContentView: View {
         var lines = ["probe transit at \(point.latitude),\(point.longitude) quotaLeftBefore \(quota) identifiers \(pool.0) -> \(pool.1)"]
         if let reach {
             lines.append("round1 grid  \(reach.coarse)")
-            lines.append("round2 main-grid edges + outer 4 km nodes \(reach.refine)")
-            lines.append("round3 outer edge cells 2x2 \(reach.outerRefine)")
-            lines.append("outer ring 15-45 km: nodes \(reach.outerPoints + reach.outerWater), water skipped \(reach.outerWater), asked \(reach.outerPoints), within 35 min \(reach.outerHits); water snapshot ready at \(reach.waterMaskMs) ms")
+            lines.append("round2 far stations + main-grid edges \(reach.refine)")
+            lines.append("round3 nodes around far stations hit \(reach.outerRefine)")
+            if let st = reach.stations { lines.append("stations: \(st)") }
+            lines.append("far stations within 35 min: \(reach.stationHits.count)")
+            for hit in reach.stationHits.sorted(by: { $0.minutes < $1.minutes }) {
+                lines.append("  hit \(hit.name) \(hit.minutes) min")
+            }
             let sampled = reach.coarse.points + reach.refine.points + reach.outerRefine.points
             let ok = reach.coarse.ok + reach.refine.ok + reach.outerRefine.ok
             let throttled = reach.coarse.throttled + reach.refine.throttled + reach.outerRefine.throttled
@@ -458,7 +463,9 @@ struct ContentView: View {
             lines.append("first draw after round 1 at \(reach.firstDrawMs) ms; second draw at \(reach.secondDrawMs) ms; final at \(reach.totalMs) ms")
             lines.append("total sampled \(sampled) ok \(ok) throttled \(throttled) in \(reach.totalMs) ms")
             let checks: [(String, Double, Double)] = [
-                ("Kyoto", 34.9858, 135.7588), ("Takatsuki", 34.8433, 135.6170), ("Sannomiya", 34.6901, 135.1955),
+                ("Kyoto (dispatch point)", 34.9858, 135.7588), ("Takatsuki (dispatch point)", 34.8433, 135.6170),
+                ("Sannomiya (dispatch point)", 34.6901, 135.1955),
+                ("Kyoto Station (MapKit)", 34.98534, 135.75831), ("Takatsuki Station (MapKit)", 34.85127, 135.61715),
             ]
             for (name, lat, lon) in checks {
                 let p = GeoPoint(latitude: lat, longitude: lon)
@@ -467,7 +474,7 @@ struct ContentView: View {
                 let inside = ring?.polygons.contains { Self.polygon($0, contains: p) } ?? false
                 lines.append("check \(name) \(lat),\(lon): field \(String(format: "%.1f", m)) min, inside 35-min ring: \(inside ? "yes" : "no")")
             }
-            lines.append("rendering: marching squares on the grid, one isochrone per minute 20...35, drawn as nested MapPolygon rings, opacity 0.5 to 20 min then fading by minute to 0.12 at 35; solid 1.5 pt edge at 35, dashed 1 pt edge at 20; pieces and holes under 1 km2 dropped")
+            lines.append("rendering: marching squares on the grid, one isochrone per minute 20...35, drawn as nested MapPolygon rings, opacity 0.5 to 20 min then fading by minute to 0.12 at 35; solid 1.5 pt edge at 35, dashed 1 pt edge at 20; pieces and holes under 1 km2 dropped except around measured points; measured far stations spread by walking at 80 m/min")
             for ring in reach.rings {
                 lines.append("ring \(ring.minutes)min polygons \(ring.polygons.count) vertices \(ring.pointCount)")
             }

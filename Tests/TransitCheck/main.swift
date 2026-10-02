@@ -99,7 +99,7 @@ let all = MarchingSquares.polygons(values: speck, width: 9, height: 9, level: 20
 check(all.count == 2 && all.contains { $0.holes.count == 1 }, "without a minimum: island, piece and hole")
 let clean = MarchingSquares.polygons(values: speck, width: 9, height: 9, level: 20, minArea: 1.5) { GeoPoint(latitude: $1, longitude: $0) }
 check(clean.count == 1 && clean[0].holes.isEmpty, "minimum drops the island and the hole")
-let kept = MarchingSquares.polygons(values: speck, width: 9, height: 9, level: 20, minArea: 1.5, keep: (x: 2, y: 2)) { GeoPoint(latitude: $1, longitude: $0) }
+let kept = MarchingSquares.polygons(values: speck, width: 9, height: 9, level: 20, minArea: 1.5, keep: [(x: 2, y: 2)]) { GeoPoint(latitude: $1, longitude: $0) }
 check(kept.count == 2, "the piece around the tapped point stays")
 
 // 5c. Outer ring: a field that keeps growing past 15 km contours through
@@ -133,8 +133,31 @@ let island = fast35.polygons.filter { MarchingSquares.contains($0.exterior.map {
 print("far station at \(String(format: "%.1f", kmFromOrigin(farPoint))) km: ring 35 polygons \(fast35.polygons.count), around the station \(island.count), field there \(String(format: "%.1f", fastRaster.minutes(at: farPoint)))")
 check(fast35.polygons.count >= 2 && island.count == 1, "far fast station is its own piece")
 check(abs(fastRaster.minutes(at: farPoint) - 25) < 0.01, "raster value at a node is the node's minutes")
-let refineOuter = fastOuter.refineNodes(inner: field)
-check(!refineOuter.isEmpty && refineOuter.allSatisfy { !fastOuter.insideMainGrid(i: $0.i, j: $0.j) }, "outer refinement stays outside the main grid")
+// A measured far station laid onto the raster survives the 1 km2 filter
+// even when only the station itself is inside 35 minutes.
+let station = GeoPoint(latitude: 34.9858, longitude: 135.7588) // Kyoto Station, 39.6 km
+let bare = OuterField(grid: grid)
+let withStation = ReachRaster(inner: field, outer: bare, overrides: [(station, 33)])
+let stationRings = withStation.rings()
+check(stationRings.first { $0.minutes == 35 }!.polygons.count == 2, "a 33-min far station keeps its own small piece")
+check(abs(withStation.minutes(at: station) - 33) < 8, "station minutes land on the nearest raster node")
+check(ReachRaster(inner: field, outer: bare).rings().first { $0.minutes == 35 }!.polygons.count == 1, "without it, nothing far")
+#if os(macOS)
+// As a station hit, the raster alone may miss the exact spot (snapped to a
+// node ~0.47 km away); the walking disc puts it back: 35 - 33 = 2 minutes,
+// 160 m around the station, at each level from 34 up.
+let kyoto = Station(name: "Kyoto Station", latitude: station.latitude, longitude: station.longitude)
+let asHit = ReachRaster(inner: field, outer: bare, stations: [(station, 33)])
+let withDiscs = TransitReachService.withStationDiscs(asHit.rings(), hits: [(kyoto, 33)])
+func covers(_ ring: IsochroneRing?, _ p: GeoPoint) -> Bool {
+    ring?.polygons.contains { MarchingSquares.contains($0.exterior.map { (x: $0.longitude, y: $0.latitude) }, (x: p.longitude, y: p.latitude)) } ?? false
+}
+check(covers(withDiscs.first { $0.minutes == 35 }, station) && covers(withDiscs.first { $0.minutes == 34 }, station), "a far station hit is drawn at its own position")
+check(!covers(withDiscs.first { $0.minutes == 33 }, station), "but not before its own minutes")
+let off = GeoPoint(latitude: station.latitude + 0.3 / 111.32, longitude: station.longitude) // 300 m north
+check(!covers(withDiscs.first { $0.minutes == 35 }, off) || covers(asHit.rings().first { $0.minutes == 35 }, off), "the disc is only the 2-minute walk")
+print("Kyoto Station hit at 33 min: inside the 35-min ring at its own position")
+#endif
 
 // 6. Quota ledger.
 var ledger = QuotaLedger()

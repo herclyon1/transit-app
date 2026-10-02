@@ -173,11 +173,13 @@ struct TransitField: Sendable {
     }
 }
 
-/// The sparse grid beyond the main one: nodes every 6 fine steps (~4 km)
-/// out to 45 km, so fast lines (shinkaisoku, shinkansen) that reach far
-/// places within 35 minutes show up. Cells on the reach edge are split 2x2
-/// (~2 km). States live on that half lattice, (4k+1) nodes per side; even
-/// indices are the ~4 km nodes.
+/// The geometry beyond the main grid out to 45 km: a lattice every 6 fine
+/// steps (~4 km) with half nodes (~2 km), (4k+1) per side; even indices are
+/// the ~4 km nodes. Far reach comes from stations (see TransitReachService),
+/// whose measurements are laid onto the raster; lattice nodes are not asked
+/// any more, because a transit ETA to a point includes the walk from the
+/// nearest station and ~4 km nodes sit up to 2.8 km from one (measured
+/// 06:01 10-03 from Umeda: 302 asked, 0 within 35 minutes).
 struct OuterField: Sendable {
     static let radiusKm = 45.0
     /// Fine steps per ~4 km cell, and per refined half cell.
@@ -286,36 +288,6 @@ struct OuterField: Sendable {
         let c = v[(j0 + 1) * count + i0], d = v[(j0 + 1) * count + i0 + 1]
         return a * (1 - u) * (1 - w) + b * u * (1 - w) + c * (1 - u) * w + d * u * w
     }
-
-    /// New half-lattice nodes for the third round: the five of every ~4 km
-    /// cell outside the main grid whose corners straddle 20-35 minutes,
-    /// outer edge first.
-    func refineNodes(inner: TransitField) -> [(i: Int, j: Int)] {
-        let v = nodeValues(inner: inner)
-        var cells: [(i: Int, j: Int, tier: Int, distance: Double)] = []
-        for cj in stride(from: 0, to: count - 1, by: 2) {
-            for ci in stride(from: 0, to: count - 1, by: 2) {
-                let corners = [v[cj * count + ci], v[cj * count + ci + 2], v[(cj + 2) * count + ci], v[(cj + 2) * count + ci + 2]]
-                let lo = corners.min()!, hi = corners.max()!
-                guard lo <= Double(TransitField.limitMinutes), hi >= Double(TransitField.solidMinutes), lo < hi else { continue }
-                let tier = hi > Double(TransitField.limitMinutes) ? 0 : 1
-                cells.append((ci, cj, tier, distanceKm(i: ci + 1, j: cj + 1)))
-            }
-        }
-        cells.sort { ($0.tier, $0.distance) < ($1.tier, $1.distance) }
-        var seen = Set<Int>()
-        var nodes: [(i: Int, j: Int)] = []
-        for c in cells {
-            for (di, dj) in [(1, 0), (0, 1), (2, 1), (1, 2), (1, 1)] {
-                let i = c.i + di, j = c.j + dj
-                guard self[i, j] == .unasked, !insideMainGrid(i: i, j: j),
-                      distanceKm(i: i, j: j) <= Self.radiusKm + 2,
-                      seen.insert(j * count + i).inserted else { continue }
-                nodes.append((i, j))
-            }
-        }
-        return nodes
-    }
 }
 
 /// The value field that gets contoured: the main grid's fine nodes inside
@@ -328,7 +300,23 @@ struct ReachRaster: Sendable {
     let centre: Int
     let values: [Double]
 
-    init(inner: TransitField, outer: OuterField?) {
+    /// Measured points beyond the lattice (stations and the nodes around
+    /// them), laid onto their nearest raster node.
+    private(set) var seeds: [MarchingSquares.Point] = []
+
+    /// Walking speed around a station: 80 m a minute, the figure Japanese
+    /// property listings use for 徒歩 minutes (不動産の表示に関する公正競争
+    /// 規約施行規則 第9条). Applied to straight-line distance, so it is a
+    /// little optimistic (real paths are longer).
+    static let walkMetresPerMinute = 80.0
+
+    /// `overrides`: measured points, set on their nearest raster node.
+    /// `stations`: measured stations; nodes within walking reach of one get
+    /// at most its minutes plus the walk, so a far station shows as an area
+    /// that fades with the walk, like the rest of the map. A walk too short
+    /// for the ~0.66 km raster to show is drawn as discs instead
+    /// (TransitReachService.withStationDiscs).
+    init(inner: TransitField, outer: OuterField?, overrides: [(GeoPoint, Double)] = [], stations: [(GeoPoint, Double)] = []) {
         grid = inner.grid
         guard let outer else {
             size = inner.grid.size
@@ -357,7 +345,45 @@ struct ReachRaster: Sendable {
                     : outer.bilinear(lattice, rx: rx, ry: ry)
             }
         }
+        let stepM = TransitGrid.spacingKm / 2 * 1000
+        for (p, m) in stations where m < TransitField.overLimit {
+            let (x, y) = Self.rasterPosition(of: p, grid: grid, centre: centre)
+            let reach = Int(((TransitField.overLimit - m) * Self.walkMetresPerMinute / stepM).rounded(.up))
+            for ry in max(0, Int(y) - reach) ... min(size - 1, Int(y) + reach + 1) {
+                for rx in max(0, Int(x) - reach) ... min(size - 1, Int(x) + reach + 1) {
+                    let dM = ((Double(rx) - x) * (Double(rx) - x) + (Double(ry) - y) * (Double(ry) - y)).squareRoot() * stepM
+                    let walk = m + dM / Self.walkMetresPerMinute
+                    if walk < v[ry * size + rx] { v[ry * size + rx] = walk }
+                }
+            }
+        }
+        var seeds: [MarchingSquares.Point] = []
+        for (p, m) in overrides {
+            let (x, y) = Self.rasterPosition(of: p, grid: grid, centre: centre)
+            let rx = Int(x.rounded()), ry = Int(y.rounded())
+            guard rx > 0, ry > 0, rx < size - 1, ry < size - 1 else { continue }
+            v[ry * size + rx] = m
+            if m <= Double(TransitField.limitMinutes) { seeds.append((x: Double(rx), y: Double(ry))) }
+        }
+        // A station's own piece is never dropped as speckle.
+        for (p, m) in stations where m <= Double(TransitField.limitMinutes) {
+            let (x, y) = Self.rasterPosition(of: p, grid: grid, centre: centre)
+            seeds.append((x: x, y: y))
+        }
         values = v
+        self.seeds = seeds
+    }
+
+    static func rasterPosition(of p: GeoPoint, grid: TransitGrid, centre: Int) -> (Double, Double) {
+        ((p.longitude - grid.origin.longitude) / grid.lonStep * 2 + Double(centre),
+         (p.latitude - grid.origin.latitude) / grid.latStep * 2 + Double(centre))
+    }
+
+    /// Raster neighbours (one fine step, ~0.66 km) of the node nearest `p`.
+    func neighbours(of p: GeoPoint) -> [GeoPoint] {
+        let (x, y) = Self.rasterPosition(of: p, grid: grid, centre: centre)
+        let rx = Int(x.rounded()), ry = Int(y.rounded())
+        return [(1, 0), (-1, 0), (0, 1), (0, -1)].map { coordinate(x: Double(rx + $0.0), y: Double(ry + $0.1)) }
     }
 
     func coordinate(x: Double, y: Double) -> GeoPoint {
@@ -366,8 +392,7 @@ struct ReachRaster: Sendable {
 
     /// Bilinear minutes at a coordinate (for checks), overLimit outside.
     func minutes(at p: GeoPoint) -> Double {
-        let x = (p.longitude - grid.origin.longitude) / grid.lonStep * 2 + Double(centre)
-        let y = (p.latitude - grid.origin.latitude) / grid.latStep * 2 + Double(centre)
+        let (x, y) = Self.rasterPosition(of: p, grid: grid, centre: centre)
         guard x >= 0, y >= 0, x < Double(size - 1), y < Double(size - 1) else { return TransitField.overLimit }
         let x0 = Int(x), y0 = Int(y), u = x - Double(x0), w = y - Double(y0)
         let a = values[y0 * size + x0], b = values[y0 * size + x0 + 1]
@@ -384,7 +409,7 @@ struct ReachRaster: Sendable {
         return TransitField.levels.compactMap { level in
             let polygons = MarchingSquares.polygons(
                 values: values, width: size, height: size, level: Double(level),
-                minArea: minArea, keep: (x: c, y: c)
+                minArea: minArea, keep: [(x: c, y: c)] + seeds
             ) { x, y in
                 coordinate(x: x, y: y)
             }
@@ -405,10 +430,11 @@ enum MarchingSquares {
     /// Edge ids: horizontal edge (x,y)-(x+1,y) is 2*(y*w+x), vertical edge
     /// (x,y)-(x,y+1) is 2*(y*w+x)+1.
     /// Exteriors and holes smaller than `minArea` (grid units squared) are
-    /// dropped, except an exterior around `keep` (the tapped point).
+    /// dropped, except exteriors around a `keep` point (the tapped point,
+    /// places measured within the limit).
     static func polygons(
         values raw: [Double], width w: Int, height h: Int, level: Double,
-        minArea: Double = 0, keep: Point? = nil,
+        minArea: Double = 0, keep: [Point] = [],
         coordinate: (Double, Double) -> GeoPoint
     ) -> [IsochronePolygon] {
         // A value exactly on the level would put an edge point on a corner
@@ -487,8 +513,7 @@ enum MarchingSquares {
             .filter { signedArea($0) > 0 }
             .filter { loop in
                 if signedArea(loop) >= minArea { return true }
-                guard let keep else { return false }
-                return contains(loop, keep)
+                return keep.contains { contains(loop, $0) }
             }
             .sorted { signedArea($0) < signedArea($1) }
         let holes = loops.filter { signedArea($0) <= -minArea && signedArea($0) < 0 }
@@ -612,15 +637,13 @@ struct RoundStats: Sendable, CustomStringConvertible {
 struct TransitReach: Sendable {
     var rings: [IsochroneRing]
     var coarse: RoundStats
-    /// Round 2: the main grid's edge cells and the ~4 km outer nodes, together.
+    /// Round 2: the main grid's edge cells and the far stations, together.
     var refine: RoundStats
-    /// Round 3: the outer cells on the reach edge, split 2x2.
+    /// Round 3: raster nodes around stations reached within 35 minutes.
     var outerRefine: RoundStats
-    var outerPoints = 0
-    var outerWater = 0
-    /// Outer ~4 km nodes reached within 35 minutes.
-    var outerHits = 0
-    var waterMaskMs = 0
+    var stations: StationReport?
+    /// Far stations (15-45 km) reached within 35 minutes, with minutes.
+    var stationHits: [(name: String, minutes: Double)] = []
     var totalMs: Int
     /// From the start until the coarse picture was handed to the map.
     var firstDrawMs: Int
@@ -686,67 +709,137 @@ struct LedgerStore: Sendable {
 
 // MARK: - Service
 
+/// A rail station found by MapKit search.
+struct Station: Codable, Sendable {
+    var name: String
+    var latitude: Double
+    var longitude: Double
+
+    var point: GeoPoint { GeoPoint(latitude: latitude, longitude: longitude) }
+}
+
+struct StationReport: Sendable, CustomStringConvertible {
+    var tiles = 0
+    var searched = 0
+    var cached = 0
+    var failed = 0
+    var stations = 0
+    var ms = 0
+
+    var description: String {
+        "tiles \(tiles) (searched \(searched), from cache \(cached), failed \(failed)), stations 15-45 km \(stations), in \(ms) ms"
+    }
+}
+
 #if os(macOS)
 import AppKit
 import MapKit
 
-/// Which points are open water (sea, lakes), read from one MapKit snapshot
-/// of the area: Apple's standard map paints water a saturated light blue
-/// (sRGB about 147-161, 210-218, 247-248 around Osaka Bay, measured
-/// 05:5x 10-03), land beige, gray or green. Points on water are not worth a
-/// transit query. A failed snapshot marks nothing as water.
-final class WaterMask: @unchecked Sendable {
-    private let snapshot: MKMapSnapshotter.Snapshot?
-    private let bitmap: NSBitmapImageRep?
+/// Rail stations around a point, from MKLocalSearch ("駅", public
+/// transport, region required), which answers up to 25 stations per region,
+/// most important first (the Kyoto tile starts with Kyoto Station; checked
+/// 06:0x 10-03). The area is cut into fixed ~20 km tiles so results can be
+/// cached on disk: stations do not move, and searches count against the
+/// app's own per-minute quota. Minor stations in dense tiles fall past the
+/// 25 cap; fast trains stop at the important ones.
+actor StationIndex {
+    static let shared = StationIndex(
+        directory: TransitReachService.supportDirectory.appendingPathComponent("stations")
+    )
+    static let tileLat = 0.18
+    static let tileLon = 0.22
+    /// Names that are a stop, taxi rank or exit near a station, not the station.
+    private static let notStations = ["Stop", "タクシー", "乗り場", "Exit", "出口", "バス"]
 
-    private init(snapshot: MKMapSnapshotter.Snapshot?) {
-        self.snapshot = snapshot
-        bitmap = snapshot
-            .flatMap { $0.image.cgImage(forProposedRect: nil, context: nil, hints: nil) }
-            .map { NSBitmapImageRep(cgImage: $0) }
+    let directory: URL
+
+    init(directory: URL) {
+        self.directory = directory
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
-    static func make(around origin: GeoPoint, radiusKm: Double) async -> WaterMask {
-        let options = MKMapSnapshotter.Options()
-        let latDelta = 2 * radiusKm / 111.32
-        options.region = MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: origin.latitude, longitude: origin.longitude),
-            span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: latDelta / cos(origin.latitude * .pi / 180))
-        )
-        options.size = NSSize(width: 1024, height: 1024)
-        options.mapType = .standard
-        options.pointOfInterestFilter = .excludingAll
-        options.showsBuildings = false
-        options.appearance = NSAppearance(named: .aqua)
-        let snapshotter = MKMapSnapshotter(options: options)
-        let snapshot: MKMapSnapshotter.Snapshot? = await withCheckedContinuation { continuation in
-            snapshotter.start(with: .global()) { snapshot, _ in continuation.resume(returning: snapshot) }
-        }
-        return WaterMask(snapshot: snapshot)
-    }
+    func stations(around origin: GeoPoint, fromKm: Double, toKm: Double) async -> ([Station], StationReport) {
+        let start = Date()
+        var report = StationReport()
+        let latPad = toKm / 111.32, lonPad = toKm / (111.32 * cos(origin.latitude * .pi / 180))
+        let la0 = Int(((origin.latitude - latPad) / Self.tileLat).rounded(.down))
+        let la1 = Int(((origin.latitude + latPad) / Self.tileLat).rounded(.down))
+        let lo0 = Int(((origin.longitude - lonPad) / Self.tileLon).rounded(.down))
+        let lo1 = Int(((origin.longitude + lonPad) / Self.tileLon).rounded(.down))
+        var tiles: [(Int, Int)] = []
+        for a in la0 ... la1 { for b in lo0 ... lo1 { tiles.append((a, b)) } }
+        report.tiles = tiles.count
 
-    var isAvailable: Bool { bitmap != nil }
-
-    /// Water when most of a 5x5 pixel patch (about 450 m) is water blue, so
-    /// a label or a bridge over the sea does not flip it.
-    func isWater(_ p: GeoPoint) -> Bool {
-        guard let snapshot, let bitmap else { return false }
-        let pt = snapshot.point(for: CLLocationCoordinate2D(latitude: p.latitude, longitude: p.longitude))
-        let sx = Int(pt.x * CGFloat(bitmap.pixelsWide) / snapshot.image.size.width)
-        // Snapshot points count up from the bottom; bitmap rows from the top.
-        let sy = bitmap.pixelsHigh - 1 - Int(pt.y * CGFloat(bitmap.pixelsHigh) / snapshot.image.size.height)
-        var water = 0, total = 0
-        for dy in -4 ... 4 where dy % 2 == 0 {
-            for dx in -4 ... 4 where dx % 2 == 0 {
-                guard let c = bitmap.colorAt(x: sx + dx, y: sy + dy)?.usingColorSpace(.sRGB) else { continue }
-                total += 1
-                let r = c.redComponent * 255, g = c.greenComponent * 255, b = c.blueComponent * 255
-                if r < 185, g > 195, b > 235 { water += 1 }
+        let dir = directory
+        let found = await withTaskGroup(of: ([Station]?, Bool).self) { group in
+            for (a, b) in tiles {
+                group.addTask {
+                    let file = dir.appendingPathComponent("\(a)_\(b).json")
+                    if let data = try? Data(contentsOf: file), let cached = try? JSONDecoder().decode([Station].self, from: data) {
+                        return (cached, true)
+                    }
+                    guard let fresh = await Self.search(tileLat: a, tileLon: b) else { return (nil, false) }
+                    if let data = try? JSONEncoder().encode(fresh) { try? data.write(to: file, options: .atomic) }
+                    return (fresh, false)
+                }
             }
+            var all: [([Station]?, Bool)] = []
+            for await item in group { all.append(item) }
+            return all
         }
-        return total > 0 && water * 5 >= total * 3
+        var stations: [Station] = []
+        for (list, cached) in found {
+            guard let list else { report.failed += 1; continue }
+            if cached { report.cached += 1 } else { report.searched += 1 }
+            stations += list
+        }
+
+        // Keep 15-45 km, drop duplicates within 300 m (Umeda / Osaka-Umeda).
+        func km(_ p: GeoPoint, _ q: GeoPoint) -> Double {
+            let dy = (p.latitude - q.latitude) * 111.32
+            let dx = (p.longitude - q.longitude) * 111.32 * cos(p.latitude * .pi / 180)
+            return (dx * dx + dy * dy).squareRoot()
+        }
+        var kept: [Station] = []
+        for s in stations {
+            let d = km(origin, s.point)
+            guard d > fromKm, d <= toKm, !kept.contains(where: { km($0.point, s.point) < 0.3 }) else { continue }
+            kept.append(s)
+        }
+        report.stations = kept.count
+        report.ms = Int(Date().timeIntervalSince(start) * 1000)
+        return (kept, report)
+    }
+
+    /// One tile's stations, or nil when the search failed (not cached then).
+    @MainActor
+    private static func search(tileLat a: Int, tileLon b: Int) async -> [Station]? {
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = "駅"
+        request.region = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: (Double(a) + 0.5) * tileLat, longitude: (Double(b) + 0.5) * tileLon),
+            span: MKCoordinateSpan(latitudeDelta: tileLat, longitudeDelta: tileLon)
+        )
+        request.resultTypes = .pointOfInterest
+        request.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
+        if #available(macOS 15.0, *) { request.regionPriority = .required }
+        do {
+            let response = try await MKLocalSearch(request: request).start()
+            return response.mapItems.compactMap { item in
+                guard let name = item.name, !notStations.contains(where: { name.contains($0) }) else { return nil }
+                let c = item.placemark.coordinate
+                return Station(name: name, latitude: c.latitude, longitude: c.longitude)
+            }
+        } catch {
+            // MKError.placemarkNotFound: a tile with no station (sea) is a real answer.
+            if (error as NSError).domain == MKErrorDomain, (error as NSError).code == Int(MKError.Code.placemarkNotFound.rawValue) {
+                return []
+            }
+            return nil
+        }
     }
 }
+
 /// One signed copy of eta-helper; Apple counts its quota by `identifier`.
 struct EtaHelper: Sendable {
     let identifier: String
@@ -965,8 +1058,10 @@ actor TransitReachService {
         let start = Date()
         let grid = TransitGrid(origin: origin)
         var field = TransitField(grid: grid)
-        // The water snapshot renders while round 1 runs.
-        async let maskTask = WaterMask.make(around: origin, radiusKm: OuterField.radiusKm + 2)
+        // Far stations are looked up (or read from cache) while round 1 runs.
+        async let stationsTask = StationIndex.shared.stations(
+            around: origin, fromKm: TransitGrid.radiusKm, toKm: OuterField.radiusKm
+        )
 
         // Round 1.
         let coarseNodes = grid.coarseQueryNodes
@@ -982,56 +1077,48 @@ actor TransitReachService {
         let firstDrawMs = Int(Date().timeIntervalSince(start) * 1000)
         try Task.checkCancellation()
 
-        // Round 2: outer ~4 km nodes first (they decide whether far places
-        // show at all), then the main grid's edges, as far as the quota goes.
-        let maskStart = Date()
-        let mask = await maskTask
-        let waterMaskMs = Int(Date().timeIntervalSince(maskStart) * 1000) + firstDrawMs
-        var outer = OuterField(grid: grid)
-        var outerNodes: [(i: Int, j: Int)] = []
-        var outerWater = 0
-        for n in outer.coarseQueryNodes {
-            if mask.isWater(outer.coordinate(i: n.i, j: n.j)) {
-                outer[n.i, n.j] = .noRoute
-                outerWater += 1
-            } else {
-                outerNodes.append(n)
-            }
-        }
+        // Round 2: far stations first (they decide whether far places show
+        // at all), then the main grid's edges, as far as the quota goes.
+        let (stations, stationReport) = await stationsTask
+        let outer = OuterField(grid: grid)
         let innerWanted = field.refineNodes()
         let budget = quotaLeft()
-        let outerTake = min(outerNodes.count, budget)
-        let innerTake = min(innerWanted.count, budget - outerTake)
-        let round2Points = outerNodes.prefix(outerTake).map { outer.coordinate(i: $0.i, j: $0.j) }
+        let stationTake = min(stations.count, budget)
+        let innerTake = min(innerWanted.count, budget - stationTake)
+        let round2Points = stations.prefix(stationTake).map(\.point)
             + innerWanted.prefix(innerTake).map { grid.coordinate(x: Double($0.x), y: Double($0.y)) }
         var (round2Results, refine) = try await fetch(round2Points, from: origin, departure: departure)
-        refine.skipped = (outerNodes.count - outerTake) + (innerWanted.count - innerTake)
-        for (n, r) in zip(outerNodes.prefix(outerTake), round2Results.prefix(outerTake)) { outer[n.i, n.j] = Self.state(r) }
-        for (n, r) in zip(innerWanted.prefix(innerTake), round2Results.dropFirst(outerTake)) { field[n.x, n.y] = Self.state(r) }
-        let outerHits = outerNodes.prefix(outerTake).filter {
-            if case let .minutes(m) = outer[$0.i, $0.j] { return m <= Double(TransitField.limitMinutes) }
-            return false
-        }.count
+        refine.skipped = (stations.count - stationTake) + (innerWanted.count - innerTake)
+        for (n, r) in zip(innerWanted.prefix(innerTake), round2Results.dropFirst(stationTake)) { field[n.x, n.y] = Self.state(r) }
+        var measured: [(GeoPoint, Double)] = []
+        var hits: [(station: Station, minutes: Double)] = []
+        for (s, r) in zip(stations.prefix(stationTake), round2Results.prefix(stationTake)) {
+            guard let m = r?.minutes else { continue }
+            measured.append((s.point, m))
+            if m <= Double(TransitField.limitMinutes) { hits.append((s, m)) }
+        }
+        round2Results = []
         try Task.checkCancellation()
-        await draw(ReachRaster(inner: field, outer: outer).rings())
+        let stationMinutes = measured
+        var raster = ReachRaster(inner: field, outer: outer, stations: stationMinutes)
+        await draw(Self.withStationDiscs(raster.rings(), hits: hits))
         let secondDrawMs = Int(Date().timeIntervalSince(start) * 1000)
         try Task.checkCancellation()
 
-        // Round 3: split the outer cells on the reach edge.
-        var outerWanted: [(i: Int, j: Int)] = []
-        for n in outer.refineNodes(inner: field) {
-            if mask.isWater(outer.coordinate(i: n.i, j: n.j)) { outer[n.i, n.j] = .noRoute } else { outerWanted.append(n) }
+        // Round 3: the raster nodes (~0.66 km) around each station reached in
+        // time, so an area served by several stations joins up.
+        let around = hits.flatMap { raster.neighbours(of: $0.station.point) }
+        let take3 = min(around.count, quotaLeft())
+        var (round3Results, outerRefine) = try await fetch(Array(around.prefix(take3)), from: origin, departure: departure)
+        outerRefine.skipped = around.count - take3
+        for (p, r) in zip(around.prefix(take3), round3Results) {
+            measured.append((p, r?.minutes ?? TransitField.overLimit))
         }
-        let take3 = min(outerWanted.count, quotaLeft())
-        var (round3Results, outerRefine) = try await fetch(
-            outerWanted.prefix(take3).map { outer.coordinate(i: $0.i, j: $0.j) }, from: origin, departure: departure
-        )
-        outerRefine.skipped = outerWanted.count - take3
-        for (n, r) in zip(outerWanted.prefix(take3), round3Results) { outer[n.i, n.j] = Self.state(r) }
+        round3Results = []
         try Task.checkCancellation()
+        raster = ReachRaster(inner: field, outer: outer, overrides: Array(measured.dropFirst(stationMinutes.count)), stations: stationMinutes)
 
-        let raster = ReachRaster(inner: field, outer: outer)
-        let rings = raster.rings()
+        let rings = Self.withStationDiscs(raster.rings(), hits: hits)
         let totalMs = Int(Date().timeIntervalSince(start) * 1000)
         let complete = coarse.unanswered == 0
         var reach = TransitReach(
@@ -1042,16 +1129,43 @@ actor TransitReachService {
             },
             warning: complete ? nil : TransitError.quotaUsedUp.errorDescription
         )
-        reach.outerPoints = outerNodes.count
-        reach.outerWater = outerWater
-        reach.outerHits = outerHits
-        reach.waterMaskMs = mask.isAvailable ? waterMaskMs : -1
+        reach.stations = stationReport
+        reach.stationHits = hits.map { ($0.station.name, $0.minutes) }
         reach.secondDrawMs = secondDrawMs
         reach.raster = raster
         let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
-        Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public); outer points \(outerNodes.count, privacy: .public) water \(outerWater, privacy: .public) hits \(outerHits, privacy: .public); round3 \(outerRefine.description, privacy: .public); rings \(summary, privacy: .public)")
+        Self.log.notice("transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) in \(totalMs, privacy: .public) ms; coarse \(coarse.description, privacy: .public); round2 \(refine.description, privacy: .public); stations \(stationReport.description, privacy: .public) hits \(hits.count, privacy: .public); round3 \(outerRefine.description, privacy: .public); rings \(summary, privacy: .public)")
         if complete { cache[origin] = (Date(), reach) }
         return reach
+    }
+
+    /// For each far station reached within the limit, the area within
+    /// walking distance (80 m a minute, straight line) at every ring level it
+    /// reaches, where the raster does not already cover the station at that
+    /// level: e.g. Kyoto Station at 33 minutes is only 160 m of walk inside
+    /// 35, far below the raster's ~0.66 km step. Each level's disc is nested
+    /// in the next, so the fade and the 35-minute edge look as elsewhere.
+    static func withStationDiscs(_ rings: [IsochroneRing], hits: [(station: Station, minutes: Double)]) -> [IsochroneRing] {
+        guard !hits.isEmpty else { return rings }
+        var byLevel = Dictionary(uniqueKeysWithValues: rings.map { ($0.minutes, $0) })
+        for level in TransitField.levels {
+            for hit in hits where hit.minutes < Double(level) {
+                let p = hit.station.point
+                let ring = byLevel[level] ?? IsochroneRing(minutes: level, polygons: [])
+                let covered = ring.polygons.contains { poly in
+                    MarchingSquares.contains(poly.exterior.map { (x: $0.longitude, y: $0.latitude) }, (x: p.longitude, y: p.latitude))
+                }
+                guard !covered else { continue }
+                let radiusKm = (Double(level) - hit.minutes) * ReachRaster.walkMetresPerMinute / 1000
+                let dLat = radiusKm / 111.32, dLon = radiusKm / (111.32 * cos(p.latitude * .pi / 180))
+                let disc = (0 ..< 24).map { k -> GeoPoint in
+                    let a = Double(k) / 24 * 2 * .pi
+                    return GeoPoint(latitude: p.latitude + dLat * sin(a), longitude: p.longitude + dLon * cos(a))
+                }
+                byLevel[level] = IsochroneRing(minutes: level, polygons: ring.polygons + [IsochronePolygon(exterior: disc, holes: [])])
+            }
+        }
+        return byLevel.values.sorted { $0.minutes < $1.minutes }
     }
 
     /// Node state for one fetch result; nil means it was never answered.
