@@ -398,7 +398,7 @@ struct ContentView: View {
     /// `Chizu -probe transit <lat,lon>`: clicks that point in transit mode
     /// and prints the query counts of both rounds, the total time and each
     /// ring's vertex count to stdout (run the binary inside Chizu.app
-    /// directly to see it). Costs up to ~1000 Apple queries.
+    /// directly to see it). Costs ~1400 Apple queries.
     private func runProbeIfRequested() async {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-probe") else { return }
@@ -409,12 +409,17 @@ struct ContentView: View {
             let point = CLLocationCoordinate2D(latitude: parts[0], longitude: parts[1])
             // Wide enough to show the far-station pieces out to ~45 km.
             position = .region(MKCoordinateRegion(center: point, span: MKCoordinateSpan(latitudeDelta: 0.9, longitudeDelta: 0.9)))
-            travel = .transit
-            origin = point
+            let waitStart = Date()
             let prewarm = await TransitReachService.shared.prewarm()
-            print("prewarm \(prewarm)")
+            // How long this tap waited for the launch prewarm (0 when it had
+            // already finished); the report's own ms is the prewarm's time.
+            print("prewarm \(prewarm); tap waited \(Int(Date().timeIntervalSince(waitStart) * 1000)) ms")
+            // Read before setting the origin: the origin change itself starts
+            // the fetch, which would already have spent round 1.
             let quota = await TransitReachService.shared.quotaLeft()
             let poolBefore = await TransitReachService.shared.poolSize
+            travel = .transit
+            origin = point
             startFetch()
             await fetchTask?.value
             let poolAfter = await TransitReachService.shared.poolSize

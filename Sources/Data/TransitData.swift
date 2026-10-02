@@ -17,8 +17,9 @@ import os
 // ("BurstThrottler", keyed on "app:<identifier>"). The app therefore ships
 // the same small eta-helper executable twenty times under different
 // identifiers (Contents/Helpers/eta1 ... eta20, see
-// Scripts/embed-eta-helpers.sh), signs 80 more copies in the background at
-// launch (100 identifiers, 5000 requests a minute), and keeps a
+// Scripts/embed-eta-helpers.sh), signs 180 more copies in the background at
+// launch (200 identifiers, 10000 requests a minute; a tap costs ~1400, so
+// six taps a minute fit), and keeps a
 // per-identifier ledger in a file shared by every running Chizu.
 
 // MARK: - Grid
@@ -876,7 +877,7 @@ struct PrewarmReport: Sendable, CustomStringConvertible {
 /// Identifiers whose minute has passed are simply used again.
 actor TransitReachService {
     static let bundledCount = 20
-    static let poolLimit = 100
+    static let poolLimit = 200
     static let supportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Chizu")
     static let shared = TransitReachService(
