@@ -3,3 +3,6 @@ build/
 DerivedData/
 xcuserdata/
 *.xcuserstate
+.claude/
+Layers/
+Config/Local.xcconfig

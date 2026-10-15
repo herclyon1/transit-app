@@ -1,0 +1,12 @@
+// Chizu target settings that live outside project.pbxproj.
+//
+// CHIZU_LAYER_INDEX_URL: where the app reads the map-layer index (index.json)
+// from; Info.plist key ChizuLayerIndexURL. Left empty here because the layer
+// files show where the owner lives: the real address goes in Config/Local.xcconfig,
+// which git ignores. Write the URL's "//" as "/$()/" there, or xcconfig reads
+// the rest of the line as a comment:
+//
+//   CHIZU_LAYER_INDEX_URL = https:/$()/bucket.example.com/path/index.json
+CHIZU_LAYER_INDEX_URL =
+
+#include? "Local.xcconfig"

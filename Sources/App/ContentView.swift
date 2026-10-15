@@ -164,11 +164,28 @@ struct ContentView: View {
     @State private var lastTransitReach: TransitReach?
     #endif
     @State private var mapGeneration = 0
+    @State private var layerStore = LayerStore.shared
+    @State private var showLayers = false
+    /// The map's region after the last pan or zoom, so switching on a layer
+    /// that is off screen (Urumqi while looking at Osaka) can move to it.
+    @State private var visibleRegion: MKCoordinateRegion?
     @State private var launchedWithoutDisplay = false
 
     var body: some View {
         MapReader { proxy in
             Map(position: $position) {
+                // Computed map layers, under the tap-to-reach rings, in index
+                // order (each layer's parts stack as exported).
+                ForEach(layerStore.visibleShapes) { shape in
+                    MapPolygon(shape.polygon)
+                        .foregroundStyle(shape.fill.opacity(shape.fillOpacity))
+                        .stroke(shape.stroke.opacity(shape.strokeOpacity), lineWidth: shape.lineWidth)
+                        .mapOverlayLevel(level: .aboveRoads)
+                }
+                ForEach(layerStore.visiblePoints) { point in
+                    Marker(point.name, systemImage: "house.fill", coordinate: point.coordinate)
+                        .tint(point.color)
+                }
                 // Outer rings first so inner ones stack on top.
                 ForEach(shapes) { shape in
                     MapPolygon(shape.polygon)
@@ -186,6 +203,9 @@ struct ContentView: View {
                 }
             }
             .mapStyle(mode.style)
+            .onMapCameraChange(frequency: .onEnd) { context in
+                visibleRegion = context.region
+            }
             .onTapGesture { location in
                 if let coordinate = proxy.convert(location, from: .local) {
                     origin = coordinate
@@ -197,21 +217,10 @@ struct ContentView: View {
         .id(mapGeneration)
         .ignoresSafeArea()
         .overlay(alignment: .topTrailing) {
-            Menu {
-                Picker("Map Mode", selection: $mode) {
-                    ForEach(MapMode.allCases) { mode in
-                        Label(mode.title, systemImage: mode.symbol).tag(mode)
-                    }
-                }
-            } label: {
-                Image(systemName: mode.symbol)
-                    .font(.title3)
-                    .frame(width: 44, height: 44)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            VStack(spacing: 10) {
+                mapModeMenu
+                layersButton
             }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .accessibilityLabel("Map Mode")
             .padding()
         }
         .overlay(alignment: .bottom) {
@@ -234,6 +243,7 @@ struct ContentView: View {
         .onChange(of: travel) {
             if origin != nil { startFetch() }
         }
+        .task { await layerStore.start() }
         #if os(macOS)
         // Sign the transit helpers' identifiers in the background now, so the
         // first transit tap never waits for codesign.
@@ -247,8 +257,69 @@ struct ContentView: View {
         }
         #endif
         #if DEBUG
+        .task {
+            applyCameraArgument()
+            // -showLayers YES: open the layer panel at launch (screenshots).
+            if UserDefaults.standard.bool(forKey: "showLayers") {
+                try? await Task.sleep(for: .seconds(1))
+                showLayers = true
+            }
+        }
         .task { await runProbeIfRequested() }
         #endif
+    }
+
+    private var mapModeMenu: some View {
+        Menu {
+            Picker("Map Mode", selection: $mode) {
+                ForEach(MapMode.allCases) { mode in
+                    Label(mode.title, systemImage: mode.symbol).tag(mode)
+                }
+            }
+        } label: {
+            Image(systemName: mode.symbol)
+                .font(.title3)
+                .frame(width: 44, height: 44)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .accessibilityLabel("Map Mode")
+    }
+
+    private var layersButton: some View {
+        Button {
+            showLayers.toggle()
+        } label: {
+            Image(systemName: "square.3.layers.3d")
+                .font(.title3)
+                .frame(width: 44, height: 44)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("图层")
+        .popover(isPresented: $showLayers, arrowEdge: .trailing) {
+            LayerPanel(store: layerStore) { layer in
+                showIfOffScreen(layer)
+            }
+            #if os(macOS)
+            .frame(width: 440, height: 560)
+            #else
+            .presentationDetents([.medium, .large])
+            .presentationCompactAdaptation(.sheet)
+            #endif
+        }
+    }
+
+    /// Moves the map to a layer just switched on when none of it is in view.
+    private func showIfOffScreen(_ layer: MapLayer) {
+        let r = layer.region
+        if let v = visibleRegion,
+           abs(v.center.latitude - r.center.latitude) < (v.span.latitudeDelta + r.span.latitudeDelta) / 2,
+           abs(v.center.longitude - r.center.longitude) < (v.span.longitudeDelta + r.span.longitudeDelta) / 2 {
+            return
+        }
+        withAnimation { position = .region(r) }
     }
 
     #if os(macOS)
@@ -390,6 +461,18 @@ struct ContentView: View {
     }
 
     #if DEBUG
+    /// `-camera lat,lon,spanDegrees`: start the map there (screenshots).
+    /// Other DEBUG switches: `-layersOn id,id` (LayerStore), `-layersKeepGcj YES` (LayerGeometry).
+    private func applyCameraArgument() {
+        guard let text = UserDefaults.standard.string(forKey: "camera") else { return }
+        let v = text.split(separator: ",").compactMap { Double($0) }
+        guard v.count == 3 else { return }
+        position = .region(MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: v[0], longitude: v[1]),
+            span: MKCoordinateSpan(latitudeDelta: v[2], longitudeDelta: v[2])
+        ))
+    }
+
     /// `Chizu -probe`: fetches walking then cycling rings at the Osaka
     /// default center, as if the user clicked there, so a run from the
     /// command line leaves per-ring evidence in the unified log

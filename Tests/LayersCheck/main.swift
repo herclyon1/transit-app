@@ -1,0 +1,80 @@
+// Command-line check for the map-layer reader (Sources/Data/Layers.swift).
+// Run: Tests/LayersCheck/run.sh [<exported layer dir>]
+import CryptoKit
+import Foundation
+import MapKit
+
+func check(_ cond: Bool, _ msg: String) { if !cond { print("FAIL: \(msg)"); exit(1) } }
+
+@main
+struct LayersCheck {
+    static func main() async throws {
+        // 1. GCJ-02 -> WGS-84, against lulc.py gcj2wgs (python, 10-16):
+        //    Beimen 43.805181,87.622858 -> 43.8039605995712,87.62000561699234.
+        let w = ChinaDatum.gcjToWgs(latitude: 43.805181, longitude: 87.622858)
+        check(abs(w.latitude - 43.8039605995712) < 1e-7 && abs(w.longitude - 87.62000561699234) < 1e-7, "gcjToWgs matches lulc.py")
+        let back = ChinaDatum.wgsToGcj(latitude: w.latitude, longitude: w.longitude)
+        check(abs(back.0 - 43.805181) < 1e-6 && abs(back.1 - 87.622858) < 1e-6, "round trip within 0.1 m")
+        let p = LayerGeometry.coordinate(lon: 135.5, lat: 34.6, datum: "wgs84")
+        check(p.latitude == 34.6 && p.longitude == 135.5, "wgs84 passes through")
+        let g = LayerGeometry.coordinate(lon: 87.622858, lat: 43.805181, datum: "gcj02")
+        check(abs(g.latitude - w.latitude) < 1e-9, "gcj02 layers are converted for MapKit")
+        print("datum: ok (Urumqi Beimen moves \(Int(((43.805181 - w.latitude) * 111195).rounded())) m north, \(Int(((87.622858 - w.longitude) * 111195 * cos(43.8 * .pi / 180)).rounded())) m east)")
+
+        // 2. A synthetic layer: outline + hole, decode, convert, sync from file:// with checksum.
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("chizu-layers-check-\(UUID().uuidString)")
+        let src = tmp.appendingPathComponent("src"), cache = tmp.appendingPathComponent("cache")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let layerJSON = ##"{"id":"t","group":"测试","title":"测试图层","datum":"wgs84","updated":"2026-10-16 00:00","source":"测试","legend":[{"color":"#F09300","text":"坐车 40 分"}],"notes":[],"parts":[{"name":"a","fill":"#F09300","fillOpacity":0.2,"stroke":"#F09300","strokeOpacity":1,"lineWidth":2,"polygons":[[[[0,0],[1,0],[1,1],[0,1]],[[0.2,0.2],[0.4,0.2],[0.4,0.4]]],[[[5,5],[6,5],[6,6]]]]}],"points":[{"name":"家","lat":0.5,"lon":0.5,"color":"#FFD60A"}],"region":{"lat":3,"lon":3,"latDelta":6,"lonDelta":6}}"##
+        func write(_ layer: String) throws {
+            let data = Data(layer.utf8)
+            let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            try data.write(to: src.appendingPathComponent("t.json"))
+            let index = #"{"format":1,"generated":"x","layers":[{"id":"t","group":"测试","title":"测试图层","file":"t.json","sha256":"\#(sha)","bytes":\#(data.count),"updated":"x"}]}"#
+            try Data(index.utf8).write(to: src.appendingPathComponent("index.json"))
+        }
+        try write(layerJSON)
+        let indexURL = src.appendingPathComponent("index.json")
+        check(try await LayerStore.sync(indexURL: indexURL, directory: cache), "first sync copies the files")
+        check(try await LayerStore.sync(indexURL: indexURL, directory: cache) == false, "second sync finds nothing new")
+        let files = LayerStore.cached(in: cache)
+        check(files.count == 1, "cached layer decodes")
+        let layer = LayerGeometry.layer(files[0])
+        check(layer.shapes.count == 2, "one shape per polygon")
+        check(layer.shapes[0].polygon.interiorPolygons?.count == 1, "hole kept")
+        check(layer.shapes[0].polygon.pointCount == 4, "outline points kept")
+        check(layer.points.count == 1, "home point kept")
+        // A changed file whose bytes do not match the index must not replace the cache.
+        try write(layerJSON.replacingOccurrences(of: "坐车 40 分", with: "坐车 45 分"))
+        var index = try String(contentsOf: indexURL, encoding: .utf8)
+        index = index.replacingOccurrences(of: #""sha256":""#, with: #""sha256":"0"#)
+        try index.write(to: indexURL, atomically: true, encoding: .utf8)
+        do { _ = try await LayerStore.sync(indexURL: indexURL, directory: cache); check(false, "bad checksum should throw") }
+        catch let e as LayerError { print("bad checksum:", e.errorDescription!) }
+        check(LayerStore.cached(in: cache).first?.legend.first?.text == "坐车 40 分", "old copy kept after a failed update")
+        // A good update replaces it.
+        try write(layerJSON.replacingOccurrences(of: "坐车 40 分", with: "坐车 45 分"))
+        check(try await LayerStore.sync(indexURL: indexURL, directory: cache), "update copies the new file")
+        check(LayerStore.cached(in: cache).first?.legend.first?.text == "坐车 45 分", "updated layer read")
+        print("cache sync: ok")
+
+        // 3. Real exported layers, if given: every polygon becomes one MKPolygon with its holes.
+        if CommandLine.arguments.count > 1 {
+            let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+            let real = LayerStore.cached(in: dir)
+            check(!real.isEmpty, "exported layers decode")
+            for f in real {
+                let l = LayerGeometry.layer(f)
+                let polys = f.parts.reduce(0) { $0 + $1.polygons.count }
+                let holes = f.parts.reduce(0) { $0 + $1.polygons.reduce(0) { $0 + $1.count - 1 } }
+                let drawnHoles = l.shapes.reduce(0) { $0 + ($1.polygon.interiorPolygons?.count ?? 0) }
+                let points = f.parts.reduce(0) { $0 + $1.polygons.reduce(0) { $0 + $1.reduce(0) { $0 + $1.count } } }
+                let drawnPoints = l.shapes.reduce(0) { $0 + $1.polygon.pointCount + ($1.polygon.interiorPolygons ?? []).reduce(0) { $0 + $1.pointCount } }
+                check(l.shapes.count == polys && drawnHoles == holes && drawnPoints == points, "\(f.id): every polygon, hole and point drawn")
+                print("\(f.id) [\(f.datum)]: \(polys) polygons, \(holes) holes, \(points) points")
+            }
+        }
+        print("all layer checks passed")
+    }
+}

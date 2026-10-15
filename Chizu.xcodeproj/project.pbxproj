@@ -11,6 +11,8 @@
 		C1A000000000000000000102 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000002 /* ContentView.swift */; };
 		C1A000000000000000000103 /* TransitData.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000003 /* TransitData.swift */; };
 		C1A000000000000000000104 /* Isochrone.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000004 /* Isochrone.swift */; };
+		C1A000000000000000000105 /* Layers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000007 /* Layers.swift */; };
+		C1A000000000000000000106 /* LayerPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000008 /* LayerPanel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -22,6 +24,11 @@
 		C1A000000000000000000011 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		C1A000000000000000000005 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		C1A000000000000000000006 /* embed-eta-helpers.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "embed-eta-helpers.sh"; sourceTree = "<group>"; };
+		C1A000000000000000000007 /* Layers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Layers.swift; sourceTree = "<group>"; };
+		C1A000000000000000000008 /* LayerPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayerPanel.swift; sourceTree = "<group>"; };
+		C1A000000000000000000009 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C1A000000000000000000012 /* Chizu.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Chizu.xcconfig; sourceTree = "<group>"; };
+		C1A000000000000000000013 /* export-layers.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = "export-layers.py"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -41,6 +48,7 @@
 				C1A000000000000000000011 /* README.md */,
 				C1A000000000000000000301 /* Sources */,
 				C1A000000000000000000306 /* Scripts */,
+				C1A000000000000000000307 /* Config */,
 				C1A000000000000000000304 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -60,6 +68,8 @@
 			children = (
 				C1A000000000000000000001 /* ChizuApp.swift */,
 				C1A000000000000000000002 /* ContentView.swift */,
+				C1A000000000000000000008 /* LayerPanel.swift */,
+				C1A000000000000000000009 /* Info.plist */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -69,6 +79,7 @@
 			children = (
 				C1A000000000000000000003 /* TransitData.swift */,
 				C1A000000000000000000004 /* Isochrone.swift */,
+				C1A000000000000000000007 /* Layers.swift */,
 			);
 			path = Data;
 			sourceTree = "<group>";
@@ -85,8 +96,17 @@
 			isa = PBXGroup;
 			children = (
 				C1A000000000000000000006 /* embed-eta-helpers.sh */,
+				C1A000000000000000000013 /* export-layers.py */,
 			);
 			path = Scripts;
+			sourceTree = "<group>";
+		};
+		C1A000000000000000000307 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				C1A000000000000000000012 /* Chizu.xcconfig */,
+			);
+			path = Config;
 			sourceTree = "<group>";
 		};
 		C1A000000000000000000304 /* Products */ = {
@@ -213,6 +233,8 @@
 				C1A000000000000000000102 /* ContentView.swift in Sources */,
 				C1A000000000000000000103 /* TransitData.swift in Sources */,
 				C1A000000000000000000104 /* Isochrone.swift in Sources */,
+				C1A000000000000000000105 /* Layers.swift in Sources */,
+				C1A000000000000000000106 /* LayerPanel.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -263,6 +285,7 @@
 		};
 		C1A000000000000000000703 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = C1A000000000000000000012 /* Chizu.xcconfig */;
 			buildSettings = {
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
@@ -270,6 +293,7 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Sources/App/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Chizu;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.navigation";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -294,6 +318,7 @@
 		};
 		C1A000000000000000000704 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = C1A000000000000000000012 /* Chizu.xcconfig */;
 			buildSettings = {
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
@@ -301,6 +326,7 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Sources/App/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Chizu;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.navigation";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
