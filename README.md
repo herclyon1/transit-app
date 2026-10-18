@@ -23,7 +23,7 @@
 
 更新不用重装：`Scripts/export-layers.py` 把上面这些文件导出成 `Layers/`（一个 index.json 加每张图一个文件，带 SHA-256；`--only cn-tw` 只重导这几张，其余照 `Layers/` 里现有的原样保留——10-17 起红橙区出图程序改了图例格式，大阪、乌鲁木齐那六张现在导不出来，10-18 发布的是 10-16 那版原文件），`Scripts/publish-layers.py` 传到中继用的腾讯云 COS 桶里一个别人猜不到的路径（`relay/chizu-layers/<32 位随机>/`，公开读、不带密钥，和手机 App 读状态的方式一样；放在 relay/ 下是因为桶的 30 天自动删除规则不管 relay/）。App 启动时、打开图层列表时（十分钟内只查一次）和点「检查更新」时读 index.json，只下载变了的文件，校验通过才替换（换了之后地图整个重建一次，因为 MapKit 对同一形状会一直沿用第一次画的颜色），存在 `~/Library/Application Support/Chizu/layers/`（iPhone 在 App 自己的目录里）；没网时显示存着的版本。地址写在 `Config/Local.xcconfig`（git 不收，因为这些图能看出家在哪），编译时进 Info.plist 的 ChizuLayerIndexURL；也可以运行时加 `-layerIndexURL <地址>`（http、https 或 file://）。这些图层文件不能放进公开仓库或公开网页。
 
-调试（Debug 版）：`-layersOn osaka-reach,urumqi-reach` 只开这几张，`-camera 纬度,经度,跨度度数` 定初始画面，`-showLayers YES` 启动后打开图层列表，`-layersKeepGcj YES` 乌鲁木齐图层不换算（看偏移）。自检：`Tests/LayersCheck/run.sh Layers`（坐标换算对 lulc.py、缓存更新与校验失败保留旧版、每块多边形和洞都画上、线和虚线、地名点、淡化底图只在图层要求时）。
+调试（Debug 版）：`-layersOn osaka-reach,urumqi-reach` 只开这几张，`-camera 纬度,经度,跨度度数` 定初始画面，`-showLayers YES` 启动后打开图层列表，`-scrollToLayer cn-tw` 列表打开在这张图，`-layersKeepGcj YES` 乌鲁木齐图层不换算（看偏移）。自检：`Tests/LayersCheck/run.sh Layers`（坐标换算对 lulc.py、缓存更新与校验失败保留旧版、每块多边形和洞都画上、线和虚线、地名点、淡化底图只在图层要求时）。
 
 怎么运行：在 Mac 上双击 `Chizu.xcodeproj` 用 Xcode 打开，窗口顶部的运行目标选「My Mac」或某台 iPhone 模拟器，按 ⌘R 运行。不需要付费开发者账号。
 

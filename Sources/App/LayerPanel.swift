@@ -10,6 +10,7 @@ struct LayerPanel: View {
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             Form {
                 if store.layers.isEmpty {
                     Section {
@@ -20,7 +21,7 @@ struct LayerPanel: View {
                 ForEach(store.groups, id: \.name) { group in
                     Section(group.name) {
                         ForEach(group.layers) { layer in
-                            row(layer)
+                            row(layer).id(layer.id)
                         }
                     }
                 }
@@ -45,6 +46,15 @@ struct LayerPanel: View {
                 }
             }
             .formStyle(.grouped)
+            #if DEBUG
+            // -scrollToLayer <id>: open the list at that layer (screenshots).
+            .task {
+                guard let id = UserDefaults.standard.string(forKey: "scrollToLayer") else { return }
+                try? await Task.sleep(for: .seconds(1))
+                proxy.scrollTo(id, anchor: .top)
+            }
+            #endif
+            }
             .navigationTitle("图层")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
