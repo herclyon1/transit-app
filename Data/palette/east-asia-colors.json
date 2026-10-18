@@ -1,0 +1,122 @@
+{
+ "source": "~/Claude/transit/japan/index.html const EAC (and RUS), copied 2026-10-18",
+ "rule": "Each country's own declared national colour (Wikipedia 'National colours'), not flag-pixel statistics, not random. Conflicts: the smaller country first changes lightness, then falls back to its own declared second colour. Every bordering or facing-across-the-sea pair needs CIE76 dE >= 15 (check_palette.py). Generator mkpal2.py, colour-word parser natcol.py.",
+ "colors": {
+  "CHN": {
+   "hex": "#CF6E6E",
+   "note": "中国：国家代表色 red"
+  },
+  "JPN": {
+   "hex": "#D69AA7",
+   "note": "日本：国家代表色 red"
+  },
+  "KOR": {
+   "hex": "#4573C9",
+   "note": "韓国：国家代表色 red"
+  },
+  "PRK": {
+   "hex": "#8EA2C7",
+   "note": "朝鮮：国家代表色 red"
+  },
+  "MNG": {
+   "hex": "#6EA5CF",
+   "note": "モンゴル：国家代表色 blue"
+  },
+  "TWN": {
+   "hex": "#6B88BD",
+   "note": "台湾：国家代表色 blue"
+  },
+  "VNM": {
+   "hex": "#CFCF6E",
+   "note": "ベトナム：国家代表色 yellow"
+  },
+  "LAO": {
+   "hex": "#C94554",
+   "note": "ラオス：国家代表色 red"
+  },
+  "KHM": {
+   "hex": "#9AAFD6",
+   "note": "カンボジア：国家代表色 red"
+  },
+  "THA": {
+   "hex": "#CF6E7E",
+   "note": "タイ：国家代表色 red"
+  },
+  "MMR": {
+   "hex": "#CFBB6E",
+   "note": "ミャンマー：国家代表色 yellow"
+  },
+  "MYS": {
+   "hex": "#C9AF45",
+   "note": "マレーシア：国家代表色 gold"
+  },
+  "SGP": {
+   "hex": "#CF6E76",
+   "note": "シンガポール：国家代表色 red"
+  },
+  "BRN": {
+   "hex": "#D6CF9A",
+   "note": "ブルネイ：国家代表色 yellow"
+  },
+  "IDN": {
+   "hex": "#C94545",
+   "note": "インドネシア：国家代表色 red"
+  },
+  "TLS": {
+   "hex": "#D69E9A",
+   "note": "東ティモール：国家代表色 red"
+  },
+  "PNG": {
+   "hex": "#D69AA1",
+   "note": "パプアニューギニア：国家代表色 red"
+  },
+  "PHL": {
+   "hex": "#BBC6DD",
+   "note": "フィリピン：国家代表色 blue"
+  },
+  "IND": {
+   "hex": "#CF8D6E",
+   "note": "インド：国家代表色 saffron"
+  },
+  "LKA": {
+   "hex": "#9AABD6",
+   "note": "スリランカ：国家代表色 blue"
+  },
+  "NPL": {
+   "hex": "#C94562",
+   "note": "ネパール：国家代表色 crimson"
+  },
+  "BTN": {
+   "hex": "#D6AE9A",
+   "note": "ブータン：国家代表色 orange"
+  },
+  "BGD": {
+   "hex": "#CF6E79",
+   "note": "バングラデシュ：国家代表色 red"
+  },
+  "PLW": {
+   "hex": "#D6D69A",
+   "note": "パラオ：条目に記載なし → 国旗主色"
+  },
+  "FSM": {
+   "hex": "#6EA8CF",
+   "note": "ミクロネシア：条目に記載なし → 国旗主色"
+  },
+  "MHL": {
+   "hex": "#6B86BD",
+   "note": "マーシャル：条目に記載なし → 国旗主色"
+  },
+  "MNP": {
+   "hex": "#4571C9",
+   "note": "北マリアナ：条目に記載なし → 国旗主色"
+  },
+  "MDV": {
+   "hex": "#C9455E",
+   "note": "モルディブ：国家代表色 red"
+  },
+  "RUS": {
+   "hex": "#6E8CCF",
+   "note": "ロシア：国家代表色 blue（Wikipedia National colours）"
+  }
+ }
+}
