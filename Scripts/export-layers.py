@@ -663,7 +663,11 @@ def main() -> None:
     kept = {}
     if a.only:
         old = os.path.join(a.out, "index.json")
-        for e in (json.load(open(old, encoding="utf-8"))["layers"] if os.path.exists(old) else []):
+        if not os.path.exists(old):
+            # Without it the index would list only these layers, and publishing it would make every
+            # app drop the others from its cache.
+            raise SystemExit(f"--only keeps the other layers of {old}, which does not exist")
+        for e in json.load(open(old, encoding="utf-8"))["layers"]:
             data = open(os.path.join(a.out, e["file"]), "rb").read()
             if hashlib.sha256(data).hexdigest() != e["sha256"]:
                 raise SystemExit(f"{e['file']} does not match {old}")
