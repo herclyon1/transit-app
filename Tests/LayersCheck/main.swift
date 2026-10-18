@@ -59,6 +59,15 @@ struct LayersCheck {
         check(LayerStore.cached(in: cache).first?.legend.first?.text == "坐车 45 分", "updated layer read")
         print("cache sync: ok")
 
+        // Open lines, dashes and named places (cn-tw): optional, so the older layers decode unchanged.
+        let linesJSON = ##"{"id":"l","group":"测试","title":"线","datum":"wgs84","updated":"x","source":"x","legend":[],"notes":[],"parts":[{"name":"界","fill":"#CF6E6E","fillOpacity":0,"stroke":"#954F4F","strokeOpacity":0.9,"lineWidth":0.8,"polygons":[],"lines":[[[0,0],[1,1],[2,1]],[[3,3]]]},{"name":"争议","fill":"#5A5A5A","fillOpacity":0,"stroke":"#5A5A5A","strokeOpacity":1,"lineWidth":1.2,"dash":[5,4],"polygons":[[[[0,0],[1,0],[1,1]]]]}],"points":[{"name":"臺北市","lat":25,"lon":121.5,"color":"#425475","kind":"seat"},{"name":"藏南","lat":28,"lon":94,"color":"#5A5A5A","kind":"area"},{"name":"家","lat":0,"lon":0,"color":"#FFD60A"}],"region":{"lat":0,"lon":0,"latDelta":1,"lonDelta":1},"base":"muted"}"##
+        let lined = LayerGeometry.layer(try JSONDecoder().decode(LayerFile.self, from: Data(linesJSON.utf8)))
+        check(lined.lines.count == 1 && lined.lines[0].polyline.pointCount == 3, "a line of 3 points drawn, a 1-point line skipped")
+        check(lined.lines[0].dash.isEmpty && lined.shapes[0].dash == [5, 4], "dash only where the part asks for it")
+        check(lined.points.map(\.kind) == [.seat, .area, .home], "point kinds read; absent = home marker")
+        check(lined.mutedBase && !layer.mutedBase, "muted base map only when the layer asks")
+        print("lines, dashes, places: ok")
+
         // 3. Real exported layers, if given: every polygon becomes one MKPolygon with its holes.
         if CommandLine.arguments.count > 1 {
             let dir = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -72,7 +81,10 @@ struct LayersCheck {
                 let points = f.parts.reduce(0) { $0 + $1.polygons.reduce(0) { $0 + $1.reduce(0) { $0 + $1.count } } }
                 let drawnPoints = l.shapes.reduce(0) { $0 + $1.polygon.pointCount + ($1.polygon.interiorPolygons ?? []).reduce(0) { $0 + $1.pointCount } }
                 check(l.shapes.count == polys && drawnHoles == holes && drawnPoints == points, "\(f.id): every polygon, hole and point drawn")
-                print("\(f.id) [\(f.datum)]: \(polys) polygons, \(holes) holes, \(points) points")
+                let lines = f.parts.reduce(0) { $0 + ($1.lines ?? []).filter { $0.count >= 2 }.count }
+                check(l.lines.count == lines, "\(f.id): every line drawn")
+                print("\(f.id) [\(f.datum)]: \(polys) polygons, \(holes) holes, \(points) points" +
+                      (lines > 0 ? ", \(lines) lines" : "") + ", \(l.points.count) places")
             }
         }
         print("all layer checks passed")

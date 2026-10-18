@@ -25,19 +25,23 @@ enum MapMode: String, CaseIterable, Identifiable {
         }
     }
 
-    var style: MapStyle {
+    /// `muted`: a layer on the map asks for the base map's muted emphasis, so its
+    /// country colours read as themselves instead of mixing with the green land
+    /// cover (cn-tw; satellite is left as it is).
+    func style(muted: Bool = false) -> MapStyle {
+        let emphasis: MapStyle.StandardEmphasis = muted ? .muted : .automatic
         switch self {
         case .explore:
-            .standard(elevation: .realistic)
+            return .standard(elevation: .realistic, emphasis: emphasis)
         case .driving:
-            .standard(elevation: .realistic, showsTraffic: true)
+            return .standard(elevation: .realistic, emphasis: emphasis, showsTraffic: true)
         case .transit:
             // MapKit has no transit map style (no transit-line layer like
             // Apple Maps' Transit mode); the closest it offers is limiting
             // points of interest to public-transport stations.
-            .standard(elevation: .realistic, pointsOfInterest: .including([.publicTransport]))
+            return .standard(elevation: .realistic, emphasis: emphasis, pointsOfInterest: .including([.publicTransport]))
         case .satellite:
-            .hybrid(elevation: .realistic)
+            return .hybrid(elevation: .realistic)
         }
     }
 }
@@ -179,12 +183,40 @@ struct ContentView: View {
                 ForEach(layerStore.visibleShapes) { shape in
                     MapPolygon(shape.polygon)
                         .foregroundStyle(shape.fill.opacity(shape.fillOpacity))
-                        .stroke(shape.stroke.opacity(shape.strokeOpacity), lineWidth: shape.lineWidth)
+                        // Round joins: the default miter join shoots spikes out of narrow bays.
+                        .stroke(shape.stroke.opacity(shape.strokeOpacity),
+                                style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round, dash: shape.dash))
+                        .mapOverlayLevel(level: .aboveRoads)
+                }
+                ForEach(layerStore.visibleLines) { line in
+                    MapPolyline(line.polyline)
+                        .stroke(line.stroke.opacity(line.strokeOpacity),
+                                style: StrokeStyle(lineWidth: line.lineWidth, lineCap: .round, lineJoin: .round, dash: line.dash))
                         .mapOverlayLevel(level: .aboveRoads)
                 }
                 ForEach(layerStore.visiblePoints) { point in
-                    Marker(point.name, systemImage: "house.fill", coordinate: point.coordinate)
-                        .tint(point.color)
+                    switch point.kind {
+                    case .home:
+                        Marker(point.name, systemImage: "house.fill", coordinate: point.coordinate)
+                            .tint(point.color)
+                    case .seat:
+                        // A capital or county seat: a dot where it is, the division's name under it
+                        // as a map title (MapKit hides titles that would overlap and shows them
+                        // again closer in).
+                        Annotation(point.name, coordinate: point.coordinate, anchor: .center) {
+                            Circle()
+                                .fill(point.color)
+                                .stroke(.white, lineWidth: 1.5)
+                                .frame(width: 8, height: 8)
+                        }
+                    case .area:
+                        Annotation(point.name, coordinate: point.coordinate, anchor: .center) {
+                            Text(point.name)
+                                .font(.caption2)
+                                .foregroundStyle(point.color)
+                        }
+                        .annotationTitles(.hidden)
+                    }
                 }
                 // Outer rings first so inner ones stack on top.
                 ForEach(shapes) { shape in
@@ -202,7 +234,7 @@ struct ContentView: View {
                         .tint(travel.color)
                 }
             }
-            .mapStyle(mode.style)
+            .mapStyle(mode.style(muted: layerStore.wantsMutedBase))
             .onMapCameraChange(frequency: .onEnd) { context in
                 visibleRegion = context.region
             }
@@ -213,8 +245,13 @@ struct ContentView: View {
                 }
             }
         }
-        // A new id builds a fresh map view (see rebuildMapIfLaunchedHeadless).
+        // A new id builds a fresh map view (see rebuildMapIfLaunchedHeadless, and
+        // LayerStore.revision: an updated layer is only drawn in its new style by a new map).
         .id(mapGeneration)
+        .onChange(of: layerStore.revision) {
+            if let visibleRegion { position = .region(visibleRegion) }
+            mapGeneration += 1
+        }
         .ignoresSafeArea()
         .overlay(alignment: .topTrailing) {
             VStack(spacing: 10) {

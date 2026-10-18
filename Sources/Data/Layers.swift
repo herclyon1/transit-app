@@ -38,7 +38,10 @@ struct LayerFile: Codable, Sendable {
     }
 
     /// Polygons drawn with one style. Each polygon is [outline, hole, hole, ...];
-    /// each ring is a list of [longitude, latitude].
+    /// each ring is a list of [longitude, latitude]. Optional: `lines`, open
+    /// lines (lists of [longitude, latitude]) in the stroke style, e.g. borders
+    /// between provinces that the country outline does not already draw; `dash`,
+    /// dash and gap lengths in points for the stroke.
     struct Part: Codable, Sendable {
         let name: String
         let fill: String
@@ -47,13 +50,19 @@ struct LayerFile: Codable, Sendable {
         let strokeOpacity: Double
         let lineWidth: Double
         let polygons: [[[[Double]]]]
+        let lines: [[[Double]]]?
+        let dash: [Double]?
     }
 
+    /// A named place. `kind` absent: a marker with a house (home, start point).
+    /// "seat": a capital or county seat, drawn as a dot with the division's name.
+    /// "area": a name written over an area (no dot), e.g. a disputed area.
     struct Point: Codable, Sendable {
         let name: String
         let lat: Double
         let lon: Double
         let color: String
+        let kind: String?
     }
 
     struct Region: Codable, Sendable {
@@ -75,6 +84,8 @@ struct LayerFile: Codable, Sendable {
     let parts: [Part]
     let points: [Point]
     let region: Region
+    /// "muted": draw the base map with muted emphasis while this layer is on.
+    let base: String?
 }
 
 /// One polygon of a layer, ready for MapPolygon.
@@ -86,13 +97,27 @@ struct LayerShape: Identifiable {
     let stroke: Color
     let strokeOpacity: Double
     let lineWidth: CGFloat
+    let dash: [CGFloat]
+}
+
+/// One open line of a layer, ready for MapPolyline.
+struct LayerLine: Identifiable {
+    let id: String
+    let polyline: MKPolyline
+    let stroke: Color
+    let strokeOpacity: Double
+    let lineWidth: CGFloat
+    let dash: [CGFloat]
 }
 
 struct LayerPoint: Identifiable {
+    enum Kind { case home, seat, area }
+
     let id: String
     let name: String
     let coordinate: CLLocationCoordinate2D
     let color: Color
+    let kind: Kind
 }
 
 /// A layer converted for drawing.
@@ -105,8 +130,10 @@ struct MapLayer: Identifiable {
     let legend: [LayerFile.LegendItem]
     let notes: [String]
     let shapes: [LayerShape]
+    let lines: [LayerLine]
     let points: [LayerPoint]
     let region: MKCoordinateRegion
+    let mutedBase: Bool
 }
 
 enum LayerGeometry {
@@ -137,8 +164,10 @@ enum LayerGeometry {
 
     static func layer(_ file: LayerFile) -> MapLayer {
         var shapes: [LayerShape] = []
+        var lines: [LayerLine] = []
         for (p, part) in file.parts.enumerated() {
             let fill = color(part.fill), stroke = color(part.stroke)
+            let dash = (part.dash ?? []).map { CGFloat($0) }
             for (i, polygon) in part.polygons.enumerated() {
                 let rings = polygon.map { ring in
                     ring.compactMap { $0.count == 2 ? coordinate(lon: $0[0], lat: $0[1], datum: file.datum) : nil }
@@ -150,19 +179,30 @@ enum LayerGeometry {
                     polygon: MKPolygon(coordinates: outline, count: outline.count, interiorPolygons: holes),
                     fill: fill, fillOpacity: part.fillOpacity,
                     stroke: stroke, strokeOpacity: part.lineWidth > 0 ? part.strokeOpacity : 0,
-                    lineWidth: part.lineWidth
+                    lineWidth: part.lineWidth, dash: dash
+                ))
+            }
+            for (i, line) in (part.lines ?? []).enumerated() {
+                let coords = line.compactMap { $0.count == 2 ? coordinate(lon: $0[0], lat: $0[1], datum: file.datum) : nil }
+                guard coords.count >= 2, part.lineWidth > 0 else { continue }
+                lines.append(LayerLine(
+                    id: "\(file.id)/\(p)/line\(i)",
+                    polyline: MKPolyline(coordinates: coords, count: coords.count),
+                    stroke: stroke, strokeOpacity: part.strokeOpacity, lineWidth: part.lineWidth, dash: dash
                 ))
             }
         }
         let points = file.points.enumerated().map { i, p in
             LayerPoint(id: "\(file.id)/pt\(i)", name: p.name,
-                       coordinate: coordinate(lon: p.lon, lat: p.lat, datum: file.datum), color: color(p.color))
+                       coordinate: coordinate(lon: p.lon, lat: p.lat, datum: file.datum), color: color(p.color),
+                       kind: p.kind == "seat" ? .seat : p.kind == "area" ? .area : .home)
         }
         let centre = coordinate(lon: file.region.lon, lat: file.region.lat, datum: file.datum)
         return MapLayer(
             id: file.id, group: file.group, title: file.title, updated: file.updated, source: file.source,
-            legend: file.legend, notes: file.notes, shapes: shapes, points: points,
-            region: MKCoordinateRegion(center: centre, span: MKCoordinateSpan(latitudeDelta: file.region.latDelta, longitudeDelta: file.region.lonDelta))
+            legend: file.legend, notes: file.notes, shapes: shapes, lines: lines, points: points,
+            region: MKCoordinateRegion(center: centre, span: MKCoordinateSpan(latitudeDelta: file.region.latDelta, longitudeDelta: file.region.lonDelta)),
+            mutedBase: file.base == "muted"
         )
     }
 }
@@ -213,6 +253,12 @@ final class LayerStore {
     private(set) var status: String?
     private(set) var isRefreshing = false
     private var lastRefresh: Date?
+    /// Goes up whenever layers already on the map are replaced by a newer copy.
+    /// The map keeps drawing a polygon in the style it first had when the same
+    /// shape comes back with new colours (10-18: an updated cn-tw stayed at the old
+    /// opacity, even after taking every overlay off for 100 ms), so ContentView
+    /// builds a fresh map view when this changes.
+    private(set) var revision = 0
 
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "layers")
     private static let enabledKey = "layersEnabled"
@@ -247,6 +293,14 @@ final class LayerStore {
 
     var visibleShapes: [LayerShape] {
         layers.filter { enabled.contains($0.id) }.flatMap(\.shapes)
+    }
+
+    var wantsMutedBase: Bool {
+        layers.contains { enabled.contains($0.id) && $0.mutedBase }
+    }
+
+    var visibleLines: [LayerLine] {
+        layers.filter { enabled.contains($0.id) }.flatMap(\.lines)
     }
 
     var visiblePoints: [LayerPoint] {
@@ -316,6 +370,7 @@ final class LayerStore {
         let built = await Task.detached(priority: .userInitiated) { () -> [MapLayer] in
             LayerStore.cached(in: LayerStore.directory).map(LayerGeometry.layer)
         }.value
+        if !layers.isEmpty { revision += 1 }
         layers = built
     }
 

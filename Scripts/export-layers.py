@@ -2,6 +2,7 @@
 """Export the computed maps as Chizu map layers.
 
     Scripts/export-layers.py [--out DIR]     # default: Layers/ next to Scripts/ (gitignored)
+    Scripts/export-layers.py --only cn-tw    # rebuild these; keep the other layers in DIR as they are
 
 Writes DIR/index.json plus one DIR/<id>.json per layer. The app draws each layer's
 polygons as MapKit polygons (ring 0 = outline, the rest = holes) over the Apple
@@ -15,6 +16,8 @@ tools already wrote:
   urumqi/fullday/g25/shapes.json         Urumqi full-day transit 40 + walk 15 (GCJ-02)
   zones/improved/data/cls_<city>.npz     red / orange zone grids (the 10-15 19:53 version,
                                          after the land-cover north-south fix; not bak-*)
+  ~/Claude/transit/tiles/ea_units.pmtiles  the transit East-Asia map's first-level divisions
+                                         (Taiwan and the mainland; see cn_tw)
 
 The reach shapes are copied point for point. The zone grids (100 m cells) are traced
 with marching squares at 0.5 on the 0/1 grid, which is the same boundary
@@ -26,6 +29,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -37,10 +41,17 @@ TT = os.path.expanduser("~/Money/styl-work/remote-ref/tools/travel-time")
 ZONES = os.path.join(TT, "zones", "improved")
 REACH_OSAKA = os.path.join(TT, "reach-v2", "full", "formal", "map", "shapes.json")
 REACH_URUMQI = os.path.join(TT, "urumqi", "fullday", "g25", "shapes.json")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EA_UNITS = os.path.expanduser("~/Claude/transit/tiles/ea_units.pmtiles")
+PALETTE = os.path.join(REPO, "Data", "palette", "east-asia-colors.json")
+TW_SEATS = os.path.join(REPO, "Data", "cn-tw", "tw-seats.json")
 
 sys.path.insert(0, ZONES)
 from lulc import CITY  # noqa: E402  (grid centre, cell size, datum of each zone grid)
 from render2 import RED, ORANGE, UNK, TEXT  # noqa: E402  (zone colours and legend wording)
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import vectortiles  # noqa: E402  (reads the transit East-Asia map's tiles)
 
 # Reach map colours and legend wording, as on preview-formal.html / g25/preview.html.
 WALK, CYCLE, TRANSIT, HOME = "#1E9E4A", "#3F7FE0", "#F09300", "#FFD60A"
@@ -273,16 +284,398 @@ def zones(city: str, kind: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------- Taiwan and the mainland
+
+def ea_units(z: int, groups: set[str], bbox: tuple[float, float, float, float]):
+    """The transit East-Asia map's first-level divisions of these countries, read back from its
+    tiles at zoom z (vectortiles.py). Shapes are rebuilt per division from the tile pieces, each
+    piece cut to its own tile first (tile buffers overlap), in whole-world tile units
+    (x * extent + px) so pieces from neighbouring tiles meet exactly.
+
+    Returns {name: (group, geometry)}, {name: label point} and {dispute name: (properties, geometry)},
+    all in world tile units; the label points are the capitals build_caps.py placed."""
+    from shapely import make_valid
+    from shapely.geometry import MultiPolygon, Polygon, box
+    from shapely.ops import unary_union
+
+    tiles = vectortiles.PMTiles(EA_UNITS)
+    w, s, e, n = bbox
+    tx = lambda lon: int((lon + 180) / 360 * 2 ** z)
+    ty = lambda lat: int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * 2 ** z)
+    pieces: dict = {}
+    disputes: dict = {}
+    group: dict = {}
+    labels: dict = {}
+    for x in range(tx(w), tx(e) + 1):
+        for y in range(ty(n), ty(s) + 1):
+            t = tiles.tile(z, x, y)
+            if t is None:
+                continue
+            for layer, ext, p, typ, rings in vectortiles.features(t, {"units", "unitlab", "disp"}):
+                world = lambda q: (x * ext + q[0], y * ext + q[1])
+                if layer == "unitlab":
+                    if p.get("grp") in groups:
+                        labels[p["n"]] = world(rings[0][0])
+                    continue
+                if layer == "units" and p.get("grp") not in groups:
+                    continue
+                polys = []
+                for r in rings:
+                    if len(r) < 3:
+                        continue
+                    a = sum(r[i - 1][0] * r[i][1] - r[i][0] * r[i - 1][1] for i in range(len(r)))
+                    if a > 0:  # MVT: positive shoelace area in y-down tile units is an outline, negative a hole
+                        polys.append([[world(q) for q in r]])
+                    elif polys:
+                        polys[-1].append([world(q) for q in r])
+                if not polys:
+                    continue
+                geom = make_valid(MultiPolygon([Polygon(pp[0], pp[1:]) for pp in polys]))
+                geom = geom.intersection(box(x * ext, y * ext, (x + 1) * ext, (y + 1) * ext))
+                if geom.is_empty:
+                    continue
+                if layer == "units":
+                    pieces.setdefault(p["n"], []).append(geom)
+                    group[p["n"]] = p["grp"]
+                else:
+                    disputes.setdefault(p["dn"], (p, []))[1].append(geom)
+    units = {k: (group[k], unary_union(v)) for k, v in pieces.items()}
+    return units, labels, {k: (p, unary_union(v)) for k, (p, v) in disputes.items()}, ext * 2 ** z
+
+
+def polygons_of(geom) -> list:
+    """Shapely geometry -> its polygons (drops lines and points left over from cutting)."""
+    if geom.geom_type == "Polygon":
+        return [geom]
+    return [g for g in getattr(geom, "geoms", []) for g in polygons_of(g)]
+
+
+def douglas_peucker(pts: list, tol: float) -> list:
+    """Keeps both ends; drops points closer than tol to the chord of what is kept."""
+    if len(pts) < 3:
+        return pts
+    keep = [False] * len(pts)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        i, j = stack.pop()
+        (x1, y1), (x2, y2) = pts[i], pts[j]
+        dx, dy = x2 - x1, y2 - y1
+        L = math.hypot(dx, dy)
+        far, at = -1.0, -1
+        for k in range(i + 1, j):
+            x, y = pts[k]
+            d = abs(dy * (x - x1) - dx * (y - y1)) / L if L else math.hypot(x - x1, y - y1)
+            if d > far:
+                far, at = d, k
+        if far > tol:
+            keep[at] = True
+            stack += [(i, at), (at, j)]
+    return [p for p, k in zip(pts, keep) if k]
+
+
+def simplify_shared(shapes: dict, tolerance) -> dict:
+    """Simplifies a set of polygons that share borders without opening gaps or overlaps between them.
+
+    Every ring is cut into arcs at the points where borders meet (a vertex with other than two
+    distinct neighbours over all rings); each arc is simplified once (Douglas-Peucker, ends kept)
+    and the same result is used by every ring that runs along it, as mapshaper does. A ring with
+    no such point is simplified whole from a fixed start. tolerance(arc, users) -> tolerance for one
+    arc, given the names of the shapes that use it.
+
+    shapes: {name: [[ring, ring, ...] per polygon]}, rings as lists of (x, y) without the closing point.
+    Returns the same structure, and every simplified arc with the names of the shapes along it
+    (an arc with two names is a border between them) and whether it is part of an outline (not
+    only of holes)."""
+    key = lambda p: (round(p[0], 3), round(p[1], 3))
+    neighbours: dict = {}
+    users: dict = {}
+    for name, polys in shapes.items():
+        for poly in polys:
+            for r in poly:
+                n = len(r)
+                for i in range(n):
+                    neighbours.setdefault(key(r[i]), set()).update((key(r[i - 1]), key(r[(i + 1) % n])))
+    node = {k for k, v in neighbours.items() if len(v) != 2}
+
+    def arcs_of(r):
+        idx = [i for i, p in enumerate(r) if key(p) in node]
+        if not idx:
+            # Canonical start (smallest point) and direction, so two shapes sharing a whole ring agree.
+            start = min(range(len(r)), key=lambda i: key(r[i]))
+            ring = r[start:] + r[:start]
+            if key(ring[-1]) < key(ring[1]):
+                ring = [ring[0]] + ring[1:][::-1]
+            return [ring + [ring[0]]], True
+        rot = r[idx[0]:] + r[:idx[0]] + [r[idx[0]]]
+        cuts = [i for i, p in enumerate(rot) if key(p) in node]
+        return [rot[a:b + 1] for a, b in zip(cuts, cuts[1:])], False
+
+    outline: set = set()
+    for name, polys in shapes.items():
+        for poly in polys:
+            for ri, r in enumerate(poly):
+                for arc in arcs_of(r)[0]:
+                    k = min(tuple(map(key, arc)), tuple(map(key, arc[::-1])))
+                    users.setdefault(k, set()).add(name)
+                    if ri == 0:
+                        outline.add(k)
+    done: dict = {}
+    out: dict = {}
+    for name, polys in shapes.items():
+        new_polys = []
+        for poly in polys:
+            new_rings = []
+            for r in poly:
+                arcs, whole = arcs_of(r)
+                ring = []
+                for arc in arcs:
+                    fwd = tuple(map(key, arc))
+                    k = min(fwd, fwd[::-1])
+                    if k not in done:
+                        canon = arc if fwd == k else arc[::-1]
+                        done[k] = douglas_peucker(canon, tolerance(canon, users[k]))
+                    s = done[k] if fwd == k else done[k][::-1]
+                    ring += s[:-1]
+                if len(ring) >= 3:
+                    new_rings.append(ring)
+            if new_rings and len(new_rings[0]) >= 3:
+                new_polys.append(new_rings)
+        out[name] = new_polys
+    return out, [(arc, users[k], k in outline) for k, arc in done.items()]
+
+
+def chain(arcs: list) -> list:
+    """Joins arcs that meet end to end into longer lines (fewer map overlays, same points)."""
+    key = lambda p: (round(p[0], 3), round(p[1], 3))
+    ends: dict = {}
+    for i, a in enumerate(arcs):
+        ends.setdefault(key(a[0]), []).append(i)
+        ends.setdefault(key(a[-1]), []).append(i)
+    used = [False] * len(arcs)
+    lines = []
+    for i in range(len(arcs)):
+        if used[i]:
+            continue
+        used[i] = True
+        line = list(arcs[i])
+        for _ in range(2):
+            while True:
+                nxt = [j for j in ends[key(line[-1])] if not used[j]]
+                if not nxt:
+                    break
+                j = nxt[0]
+                used[j] = True
+                a = arcs[j] if key(arcs[j][0]) == key(line[-1]) else arcs[j][::-1]
+                line += a[1:]
+            line.reverse()
+        lines.append(line)
+    return lines
+
+
+def darker(hex_colour: str, f: float) -> str:
+    v = int(hex_colour.lstrip("#"), 16)
+    return "#%02X%02X%02X" % tuple(round(((v >> s) & 0xFF) * f) for s in (16, 8, 0))
+
+
+def cn_tw() -> dict:
+    """Taiwan and the mainland, each in its national colour, by actual administration.
+
+    Shapes: the transit East-Asia map's first-level divisions (OSM boundaries cut to the coast,
+    WGS-84; ~/Claude/transit/pipeline/japan/README.md), read back from tiles/ea_units.pmtiles at
+    zoom 8, where one tile unit is about 35 m at Taiwan's latitude. There 香港 and 澳門 are
+    divisions of the CHN group, so they are filled as mainland and outlined as divisions of their
+    own. The mainland is PRC-administered land only: 藏南 (claimed, Indian-administered) is outside
+    the 西藏 shape, 阿克赛钦 inside 新疆 / 西藏. Taiwan's divisions include 澎湖, 金門, 馬祖 (連江縣),
+    綠島, 蘭嶼, 小琉球, 龜山島, and 東沙 and 太平島 (高雄市).
+
+    Disputed areas where China is a party (the transit map's disp layer) are drawn as dashed
+    outlines with who claims and who administers, as the owner's rule wants (IDEAS.md 0.4)."""
+    from shapely import make_valid
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+
+    pal = json.load(open(PALETTE, encoding="utf-8"))["colors"]
+    CHN, TWN = pal["CHN"]["hex"], pal["TWN"]["hex"]
+    z = 8
+    units, labels, disputes, world = ea_units(z, {"CHN", "TWN"}, (73, 3, 136, 54))
+    px = 360 / world  # degrees of longitude per world tile unit
+
+    def lonlat(p):
+        lon = p[0] / world * 360 - 180
+        lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * p[1] / world))))
+        return [round(lon, 5), round(lat, 5)]
+
+    def world_xy(lon, lat):
+        return ((lon + 180) / 360 * world, (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * world)
+
+    # Fine where both coasts of the strait are seen up close (Fujian, eastern Guangdong, southern
+    # Zhejiang, Taiwan and its islands), medium for the rest of the south-east coast that shares
+    # the screen with Taiwan, coarse inland, where whole provinces are only seen zoomed out.
+    def inside(w, s, e, n):
+        x0, y0 = world_xy(w, n)
+        x1, y1 = world_xy(e, s)
+        return lambda p: x0 <= p[0] <= x1 and y0 <= p[1] <= y1
+    near = inside(116.5, 21.5, 122.5, 27.2)
+    coast = inside(108.0, 17.0, 126.0, 33.0)
+    FINE, MEDIUM, COARSE = 2.0, 6.0, 30.0  # world tile units: about 70 m, 200 m, 1 km
+
+    def tolerance(arc, who):
+        if any(units[n][0] == "TWN" for n in who) or any(near(p) for p in arc):
+            return FINE
+        if len(who) == 1 and any(coast(p) for p in arc):  # a shore, compared against Apple's
+            return MEDIUM
+        return COARSE
+
+    shapes = {}
+    for name, (grp, geom) in units.items():
+        polys = []
+        for poly in polygons_of(geom):
+            rings = [list(poly.exterior.coords)[:-1]] + [list(i.coords)[:-1] for i in poly.interiors]
+            polys.append(rings)
+        shapes[name] = polys
+    simple, arcs = simplify_shared(shapes, tolerance)
+
+    # Drop specks: mainland islets under 2 km2 away from the strait (0.1 km2 near it); keep
+    # every island of Taiwan.
+    km2 = (px * 111.32 * math.cos(math.radians(25))) ** 2  # km2 per square world unit near 25 N
+    kept: dict = {}
+    for name, polys in simple.items():
+        grp = units[name][0]
+        keep = []
+        for rings in polys:
+            a = Polygon(rings[0]).area * km2
+            if grp == "TWN" or a >= (0.1 if near(rings[0][0]) else 2.0):
+                keep.append(rings)
+        kept[name] = keep
+
+    def solid(geom):
+        """The union's holes are lakes the transit pipeline cut out (cut_water_admin.py) and specks
+        where two divisions' borders do not quite meet; keeps the lakes (1 km2 or more)."""
+        return unary_union([Polygon(p.exterior, [i for i in p.interiors if Polygon(i).area * km2 >= 1.0])
+                            for p in polygons_of(geom)])
+
+    union = {grp: solid(unary_union([make_valid(Polygon(r[0], r[1:])) for n, polys in kept.items()
+                                     if units[n][0] == grp for r in polys])) for grp in ("CHN", "TWN")}
+
+    def country(grp):
+        return [[[lonlat(p) for p in list(poly.exterior.coords)[:-1]]] +
+                [[lonlat(p) for p in list(i.coords)[:-1]] for i in poly.interiors]
+                for poly in polygons_of(union[grp])]
+
+    def divisions(grp):
+        """Borders between divisions of the country; shores belong to the country outline. Where two
+        neighbours' borders do not share points (about 700 km of China's, e.g. 内蒙古 / 甘肃), each
+        side's own stretch inside the country is drawn, so the line has no gaps."""
+        from shapely.geometry import LineString
+        edge = union[grp].boundary
+        def inside(a):
+            mid = LineString(a).interpolate(0.5, normalized=True)
+            return mid.within(union[grp]) and mid.distance(edge) > 3
+
+        inner = [a for a, who, out in arcs if {units[n][0] for n in who} == {grp} and len(a) >= 2 and
+                 (len(who) >= 2 or (out and inside(a)))]
+        return [[lonlat(p) for p in line] for line in chain(inner)]
+
+    disputed = []
+    claim_points = []
+    for dn, (p, geom) in sorted(disputes.items()):
+        if "CHN" not in p.get("de_facto", "") and "中国" not in p.get("note", ""):
+            continue
+        for poly in polygons_of(geom.simplify(COARSE)):
+            disputed.append([[lonlat(q) for q in list(poly.exterior.coords)[:-1]]])
+        c = geom.representative_point()
+        claim_points.append({"name": f"{dn}（{p['note']}）", "lat": lonlat((c.x, c.y))[1],
+                             "lon": lonlat((c.x, c.y))[0], "color": "#5A5A5A", "kind": "area"})
+
+    # Over the muted base map (see "base"): 0.6 reads as red and blue at once; at 0.75 Apple's own
+    # place names on the mainland (Fuqing) fade into the red, at 0.55 Taiwan turns grey (app
+    # screenshots, 10-18). Outlines 1 pt: thicker ones merge the islets off Fujian into one dark band.
+    fill = 0.6
+    parts = [
+        part("大陆", country("CHN"), CHN, fill, darker(CHN, 0.62), 1.0),
+        part("台湾", country("TWN"), TWN, fill, darker(TWN, 0.62), 1.0),
+        dict(part("大陆一级行政区界", [], CHN, 0, darker(CHN, 0.72), 0.8, 0.9), lines=divisions("CHN")),
+        dict(part("台湾县市界", [], TWN, 0, darker(TWN, 0.72), 0.8, 0.9), lines=divisions("TWN")),
+        dict(part("争议区（官方主张）", disputed, "#5A5A5A", 0, "#5A5A5A", 1.2), dash=[5, 4]),
+    ]
+
+    seats = json.load(open(TW_SEATS, encoding="utf-8"))
+    points = [{"name": s["unit"], "lat": s["lat"], "lon": s["lon"], "color": darker(TWN, 0.62), "kind": "seat"}
+              for s in seats["seats"]]
+    missing = {n for n, (g, _) in units.items() if g == "TWN"} - {s["unit"] for s in seats["seats"]}
+    if missing:
+        raise SystemExit(f"Data/cn-tw/tw-seats.json has no seat for {sorted(missing)}")
+    for n in sorted(n for n, (g, _) in units.items() if g == "CHN"):
+        if n in labels:
+            lon, lat = lonlat(labels[n])
+            points.append({"name": n, "lat": lat, "lon": lon, "color": darker(CHN, 0.62), "kind": "seat"})
+    points += claim_points
+
+    # Frame Taiwan's main island and the strait, not 東沙 / 太平島 far to the south-west.
+    tw = [q for poly in parts[1]["polygons"] for q in poly[0] if q[0] > 118 and q[1] > 21]
+    xs, ys = [q[0] for q in tw], [q[1] for q in tw]
+    src = f"{EA_UNITS.replace(os.path.expanduser('~'), '~')}（transit 东亚地图）"
+    return {
+        "id": "cn-tw", "group": "台湾", "title": "台湾与大陆", "datum": "wgs84",
+        "updated": mtime(EA_UNITS),
+        "source": f"边界：OpenStreetMap 一级行政区（ODbL），取自 {src}；县治：OSM admin_centre（{seats['osm_base'][:10]}）"
+                  f"；颜色：Data/palette/east-asia-colors.json（= ~/Claude/transit/japan/index.html const EAC）· 导出于 {datetime.now().strftime('%Y-%m-%d')}",
+        "legend": [{"color": TWN, "text": "台湾（按实际管理，含澎湖、金门、马祖）"},
+                   {"color": CHN, "text": "大陆"},
+                   {"color": darker(CHN, 0.72), "text": "一级行政区界"},
+                   {"color": "#5A5A5A", "text": "争议区（虚线，标注谁主张、谁管理）"}],
+        "notes": ["颜色 = 国家代表色（维基 National colours），取值同 transit 东亚地图",
+                  "按实际管理填色：香港、澳门同 transit 东亚地图，算大陆一侧、单独画界；藏南不在大陆填色内",
+                  "名字标在省会、县治（县市政府所在地）上"],
+        "parts": parts,
+        "points": points,
+        "region": {"lat": round((min(ys) + max(ys)) / 2, 6), "lon": round((min(xs) + max(xs)) / 2, 6),
+                   "latDelta": round((max(ys) - min(ys)) * 1.15, 6), "lonDelta": round((max(xs) - min(xs)) * 1.15, 6)},
+        # Apple's standard map tints land green and shades the relief; over that Taiwan's blue
+        # turns grey-green (tried 0.30-0.75 in the app, 10-18). Muted emphasis lets both read.
+        "base": "muted",
+    }
+
+
+BUILDERS = {
+    "osaka-reach": reach_osaka,
+    "osaka-zones-place": lambda: zones("osaka", "place"),
+    "osaka-zones-home": lambda: zones("osaka", "home"),
+    "urumqi-reach": reach_urumqi,
+    "urumqi-zones-place": lambda: zones("urumqi", "place"),
+    "urumqi-zones-home": lambda: zones("urumqi", "home"),
+    "cn-tw": cn_tw,
+}
+
+
 def main() -> None:
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(here, "Layers"))
+    ap.add_argument("--only", help="comma-separated layer ids to rebuild; every other layer already in "
+                                   "OUT/index.json is kept byte for byte (its file must match its SHA-256)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    layers = [reach_osaka(), zones("osaka", "place"), zones("osaka", "home"),
-              reach_urumqi(), zones("urumqi", "place"), zones("urumqi", "home")]
+    only = set(a.only.split(",")) if a.only else set(BUILDERS)
+    if only - set(BUILDERS):
+        raise SystemExit(f"unknown layer ids: {sorted(only - set(BUILDERS))}")
+    kept = {}
+    if a.only:
+        old = os.path.join(a.out, "index.json")
+        for e in (json.load(open(old, encoding="utf-8"))["layers"] if os.path.exists(old) else []):
+            data = open(os.path.join(a.out, e["file"]), "rb").read()
+            if hashlib.sha256(data).hexdigest() != e["sha256"]:
+                raise SystemExit(f"{e['file']} does not match {old}")
+            kept[e["id"]] = e
     index = {"format": 1, "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "layers": []}
-    for L in layers:
+    for lid, build in BUILDERS.items():
+        if lid not in only:
+            if lid in kept:
+                index["layers"].append(kept[lid])
+                print(f"{lid:22s} kept as it was ({kept[lid]['bytes'] / 1e3:.1f} kB)")
+            continue
+        L = build()
         data = json.dumps(L, ensure_ascii=False, separators=(",", ":")).encode()
         name = f"{L['id']}.json"
         with open(os.path.join(a.out, name), "wb") as f:
@@ -290,9 +683,11 @@ def main() -> None:
         index["layers"].append({"id": L["id"], "group": L["group"], "title": L["title"], "file": name,
                                 "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                                 "updated": L["updated"]})
-        pts = sum(len(r) for p in L["parts"] for poly in p["polygons"] for r in poly)
+        pts = sum(len(r) for p in L["parts"] for poly in p["polygons"] for r in poly) + \
+            sum(len(x) for p in L["parts"] for x in p.get("lines", []))
         print(f"{L['id']:22s} {len(data) / 1e3:8.1f} kB  " +
-              ", ".join(f"{p['name']} {len(p['polygons'])} 块 {sum(len(x) - 1 for x in p['polygons'])} 洞" for p in L["parts"]) +
+              ", ".join(f"{p['name']} {len(p['polygons'])} 块 {sum(len(x) - 1 for x in p['polygons'])} 洞" +
+                        (f" {len(p['lines'])} 条线" if "lines" in p else "") for p in L["parts"]) +
               f"  points {pts}")
     with open(os.path.join(a.out, "index.json"), "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, indent=1)

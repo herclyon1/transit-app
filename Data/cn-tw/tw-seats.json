@@ -1,0 +1,205 @@
+{
+ "source": "OpenStreetMap (© OpenStreetMap contributors, ODbL 1.0): the admin_centre member of each Taiwan admin_level=4 boundary relation, read through overpass-api.de",
+ "osm_base": "2026-10-18T12:21:51Z",
+ "why": "The transit East-Asia label points (build_caps.py) put 苗栗縣 at 頭份市 and 嘉義縣 at 民雄鄉; the seats are 苗栗市 and 太保市.",
+ "seats": [
+  {
+   "unit": "臺北市",
+   "iso": "TW-TPE",
+   "relation": 1293250,
+   "seat": "臺北市",
+   "node": 1147314253,
+   "lat": 25.03752,
+   "lon": 121.56368
+  },
+  {
+   "unit": "新北市",
+   "iso": "TW-NWT",
+   "relation": 1527220,
+   "seat": "新北市",
+   "node": 60655699,
+   "lat": 25.011997,
+   "lon": 121.465662
+  },
+  {
+   "unit": "桃園市",
+   "iso": "TW-TAO",
+   "relation": 2770986,
+   "seat": "桃園市",
+   "node": 60655687,
+   "lat": 24.992999,
+   "lon": 121.301
+  },
+  {
+   "unit": "臺中市",
+   "iso": "TW-TXG",
+   "relation": 2921154,
+   "seat": "臺中市",
+   "node": 60655918,
+   "lat": 24.163162,
+   "lon": 120.647828
+  },
+  {
+   "unit": "臺南市",
+   "iso": "TW-TNN",
+   "relation": 2418506,
+   "seat": "臺南市",
+   "node": 3014041771,
+   "lat": 22.991235,
+   "lon": 120.184982
+  },
+  {
+   "unit": "高雄市",
+   "iso": "TW-KHH",
+   "relation": 2127079,
+   "seat": "高雄市",
+   "node": 60655691,
+   "lat": 22.620335,
+   "lon": 120.312038
+  },
+  {
+   "unit": "基隆市",
+   "iso": "TW-KEE",
+   "relation": 1296154,
+   "seat": "基隆市",
+   "node": 2543492706,
+   "lat": 25.131723,
+   "lon": 121.744652
+  },
+  {
+   "unit": "新竹市",
+   "iso": "TW-HSZ",
+   "relation": 2849488,
+   "seat": "新竹市",
+   "node": 60656019,
+   "lat": 24.806633,
+   "lon": 120.968683
+  },
+  {
+   "unit": "嘉義市",
+   "iso": "TW-CYI",
+   "relation": 2790418,
+   "seat": "嘉義市",
+   "node": 60655922,
+   "lat": 23.481109,
+   "lon": 120.453541
+  },
+  {
+   "unit": "新竹縣",
+   "iso": "TW-HSQ",
+   "relation": 2912613,
+   "seat": "竹北市",
+   "node": 60656001,
+   "lat": 24.839682,
+   "lon": 121.004078
+  },
+  {
+   "unit": "苗栗縣",
+   "iso": "TW-MIA",
+   "relation": 2915592,
+   "seat": "苗栗市",
+   "node": 60655965,
+   "lat": 24.561483,
+   "lon": 120.819233
+  },
+  {
+   "unit": "彰化縣",
+   "iso": "TW-CHA",
+   "relation": 2917549,
+   "seat": "彰化市",
+   "node": 60655648,
+   "lat": 24.080767,
+   "lon": 120.5423
+  },
+  {
+   "unit": "南投縣",
+   "iso": "TW-NAN",
+   "relation": 2497975,
+   "seat": "南投市",
+   "node": 60655970,
+   "lat": 23.909956,
+   "lon": 120.683706
+  },
+  {
+   "unit": "雲林縣",
+   "iso": "TW-YUN",
+   "relation": 2915930,
+   "seat": "斗六市",
+   "node": 60655901,
+   "lat": 23.705053,
+   "lon": 120.537252
+  },
+  {
+   "unit": "嘉義縣",
+   "iso": "TW-CYQ",
+   "relation": 2908173,
+   "seat": "太保市",
+   "node": 60655938,
+   "lat": 23.459647,
+   "lon": 120.332876
+  },
+  {
+   "unit": "屏東縣",
+   "iso": "TW-PIF",
+   "relation": 2775815,
+   "seat": "屏東市",
+   "node": 60655650,
+   "lat": 22.662805,
+   "lon": 120.491593
+  },
+  {
+   "unit": "宜蘭縣",
+   "iso": "TW-ILA",
+   "relation": 2912630,
+   "seat": "宜蘭縣",
+   "node": 60655963,
+   "lat": 24.730279,
+   "lon": 121.763115
+  },
+  {
+   "unit": "花蓮縣",
+   "iso": "TW-HUA",
+   "relation": 2921156,
+   "seat": "花蓮市",
+   "node": 60655639,
+   "lat": 23.982074,
+   "lon": 121.60681
+  },
+  {
+   "unit": "臺東縣",
+   "iso": "TW-TTT",
+   "relation": 2921155,
+   "seat": "臺東市",
+   "node": 60655863,
+   "lat": 22.756045,
+   "lon": 121.145654
+  },
+  {
+   "unit": "澎湖縣",
+   "iso": "TW-PEN",
+   "relation": 3339738,
+   "seat": "馬公市",
+   "node": 60655645,
+   "lat": 23.566377,
+   "lon": 119.578489
+  },
+  {
+   "unit": "金門縣",
+   "iso": "TW-KIN",
+   "relation": 3339695,
+   "seat": "金門縣",
+   "node": 2703829508,
+   "lat": 24.436764,
+   "lon": 118.318643
+  },
+  {
+   "unit": "連江縣",
+   "iso": "TW-LIE",
+   "relation": 3777249,
+   "seat": "南竿鄉",
+   "node": 60655664,
+   "lat": 26.153083,
+   "lon": 119.938627
+  }
+ ]
+}

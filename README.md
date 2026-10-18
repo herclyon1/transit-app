@@ -12,17 +12,18 @@
 
 ## 算好的地图（图层）
 
-右上角地图模式按钮下面的「图层」按钮打开图层列表（Mac 是弹出框，iPhone 是半屏面板），按城市分组，每张图一个开关，下面是它出图时用的图例原话和「数据来源 · 算于何时」一行。打开一张不在当前画面里的图（比如在大阪时开乌鲁木齐），地图会自动移过去。图画在苹果底图上、路名下面，用 MapKit 的多边形（带洞），能缩放平移；每块形状原样画，不简化。现有六张：
+右上角地图模式按钮下面的「图层」按钮打开图层列表（Mac 是弹出框，iPhone 是半屏面板），按城市分组，每张图一个开关，下面是它出图时用的图例原话和「数据来源 · 算于何时」一行。打开一张不在当前画面里的图（比如在大阪时开乌鲁木齐），地图会自动移过去。图画在苹果底图上、路名下面，用 MapKit 的多边形（带洞）和线，能缩放平移；大阪、乌鲁木齐的形状原样画，不简化。现有七张：
 
 - 大阪 从家出发（正式版）：步行 15 分（绿）、骑车 20 分（蓝，另需取车停车约 5 分）、坐车 40 分（橙，全天一般用时），家是黄色标记。来自 travel-time 工具的 `reach-v2/full/formal/map/shapes.json`。
 - 乌鲁木齐 从家出发（全天版）：走路 15 分钟、坐车 40 分钟。来自 `urumqi/fullday/g25/shapes.json`。
 - 红橙区，大阪、乌鲁木齐各两张（看地方本身 / 从家出发）：红、橙（乌鲁木齐看地方那张另有蓝灰「定不了」），加浅灰「不判（没人住）」和深灰「研究范围外」，和 `zones/improved/out/*_preview.png` 同一套规则和图例。来自 `zones/improved/data/cls_<城市>.npz`（10-15 19:53 修好土地分类南北错位后的版本），按 100 米格子描边，和出图程序 render2.py 涂色的边界一样，所以街道级放大能看到 100 米的格子角。
+- 台湾 台湾与大陆：按实际管理填色，台湾（含澎湖、金门、马祖、绿岛、兰屿、小琉球、龟山岛，以及高雄市管的东沙、太平岛）蓝 #6B88BD，大陆红 #CF6E6E，都是国家代表色（维基 National colours，`Data/palette/east-asia-colors.json`，取值同 transit 东亚地图）；国界和海岸是同色系深色线，一级行政区界（中国各省、台湾 22 县市）是细线；台湾县市名标在县治（OSM 各县市边界的 admin_centre，`Data/cn-tw/tw-seats.json`），中国省名标在省会；藏南、阿克赛钦等中国一方的争议区画灰色虚线，写明谁主张、谁管理。香港、澳门照 transit 东亚地图的数据算大陆一侧、单独画界。形状来自 transit 东亚地图已经做好的 OSM 一级行政区（按海岸线裁过，WGS-84），从 `~/Claude/transit/tiles/ea_units.pmtiles` 第 8 级读回（`Scripts/vectortiles.py`，一格约 35 米）；相邻两区共用的边只简化一次（不出缝），海峡两岸约 70 米、东南沿海海岸约 200 米、其余约 1 公里，文件约 1.1 MB。这张图打开时底图换成苹果的「淡化」样式（muted），不然台湾的蓝和底图的绿地叠成灰绿，看不出两边。
 
 坐标：乌鲁木齐两类图是按中国的偏移坐标（GCJ-02，高德用的）算的。实测（10-16，这台 Mac，地区日本）苹果地图在乌鲁木齐用的是 WGS-84：不换算直接画，步行圈相对路网往东北偏约 270 米；换成 WGS-84 后，圈的东边和阿勒泰路高架、克拉玛依西路的相对位置和高德底图上的出图一致。所以 App 画乌鲁木齐图层前先换成 WGS-84（`LayerGeometry.coordinate`）。手机若在中国大陆用、苹果改给高德底图时是否也要换，还没实测。
 
-更新不用重装：`Scripts/export-layers.py` 把上面这些文件导出成 `Layers/`（一个 index.json 加每张图一个文件，带 SHA-256），`Scripts/publish-layers.py` 传到中继用的腾讯云 COS 桶里一个别人猜不到的路径（`relay/chizu-layers/<32 位随机>/`，公开读、不带密钥，和手机 App 读状态的方式一样；放在 relay/ 下是因为桶的 30 天自动删除规则不管 relay/）。App 启动时、打开图层列表时（十分钟内只查一次）和点「检查更新」时读 index.json，只下载变了的文件，校验通过才替换，存在 `~/Library/Application Support/Chizu/layers/`（iPhone 在 App 自己的目录里）；没网时显示存着的版本。地址写在 `Config/Local.xcconfig`（git 不收，因为这些图能看出家在哪），编译时进 Info.plist 的 ChizuLayerIndexURL；也可以运行时加 `-layerIndexURL <地址>`（http、https 或 file://）。这些图层文件不能放进公开仓库或公开网页。
+更新不用重装：`Scripts/export-layers.py` 把上面这些文件导出成 `Layers/`（一个 index.json 加每张图一个文件，带 SHA-256；`--only cn-tw` 只重导这几张，其余照 `Layers/` 里现有的原样保留——10-17 起红橙区出图程序改了图例格式，大阪、乌鲁木齐那六张现在导不出来，10-18 发布的是 10-16 那版原文件），`Scripts/publish-layers.py` 传到中继用的腾讯云 COS 桶里一个别人猜不到的路径（`relay/chizu-layers/<32 位随机>/`，公开读、不带密钥，和手机 App 读状态的方式一样；放在 relay/ 下是因为桶的 30 天自动删除规则不管 relay/）。App 启动时、打开图层列表时（十分钟内只查一次）和点「检查更新」时读 index.json，只下载变了的文件，校验通过才替换（换了之后地图整个重建一次，因为 MapKit 对同一形状会一直沿用第一次画的颜色），存在 `~/Library/Application Support/Chizu/layers/`（iPhone 在 App 自己的目录里）；没网时显示存着的版本。地址写在 `Config/Local.xcconfig`（git 不收，因为这些图能看出家在哪），编译时进 Info.plist 的 ChizuLayerIndexURL；也可以运行时加 `-layerIndexURL <地址>`（http、https 或 file://）。这些图层文件不能放进公开仓库或公开网页。
 
-调试（Debug 版）：`-layersOn osaka-reach,urumqi-reach` 只开这几张，`-camera 纬度,经度,跨度度数` 定初始画面，`-showLayers YES` 启动后打开图层列表，`-layersKeepGcj YES` 乌鲁木齐图层不换算（看偏移）。自检：`Tests/LayersCheck/run.sh Layers`（坐标换算对 lulc.py、缓存更新与校验失败保留旧版、每块多边形和洞都画上）。
+调试（Debug 版）：`-layersOn osaka-reach,urumqi-reach` 只开这几张，`-camera 纬度,经度,跨度度数` 定初始画面，`-showLayers YES` 启动后打开图层列表，`-layersKeepGcj YES` 乌鲁木齐图层不换算（看偏移）。自检：`Tests/LayersCheck/run.sh Layers`（坐标换算对 lulc.py、缓存更新与校验失败保留旧版、每块多边形和洞都画上、线和虚线、地名点、淡化底图只在图层要求时）。
 
 怎么运行：在 Mac 上双击 `Chizu.xcodeproj` 用 Xcode 打开，窗口顶部的运行目标选「My Mac」或某台 iPhone 模拟器，按 ⌘R 运行。不需要付费开发者账号。
 

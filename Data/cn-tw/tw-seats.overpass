@@ -1,0 +1,8 @@
+[out:json][timeout:90];
+rel["boundary"="administrative"]["admin_level"="4"]["ISO3166-2"~"^TW-"]->.r;
+.r out ids tags;
+foreach.r->.one(
+  .one out ids;
+  node(r.one:"admin_centre");
+  out;
+);
