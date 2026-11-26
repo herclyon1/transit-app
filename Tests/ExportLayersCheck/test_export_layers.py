@@ -1,0 +1,152 @@
+#!/opt/homebrew/bin/python3
+"""Offline verification for Scripts/export-layers.py (reach_oue* / reach_* + index integrity + Swift LayersCheck).
+
+Never invokes publish-layers.py or touches remote COS. Exports into an isolated temporary directory
+and verifies:
+  1. Shebang uses /opt/homebrew/bin/python3 (no stale python3.14) and syntax compiles cleanly.
+  2. --only refuses missing index.json (c5003b0 regression) and refuses unknown layer IDs.
+  3. Exporting all 5 reach layers (osaka-reach, oue-reach-classes, oue-reach, oue-reach-0845,
+     urumqi-reach) succeeds on stdlib Python 3.15, preserves all untouched layers byte-for-byte,
+     produces valid index.json SHA-256 checksums, and matches source shapes*.json point-for-point
+     plus existing Layers/*.json SHA-256 parity.
+  4. OUE layers (oue-reach-0845, oue-reach, oue-reach-classes) satisfy coordinate/datum/region/
+     OUE_GATE (34.7498, 135.5441) invariants.
+  5. Swift Tests/LayersCheck/run.sh decodes every polygon, hole, point, and line of the freshly
+     exported directory with RC=0.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import pathlib
+import py_compile
+import shutil
+import subprocess
+import sys
+import tempfile
+
+PY = "/opt/homebrew/bin/python3"
+REPO = pathlib.Path(__file__).resolve().parents[2]
+EXPORT_SCRIPT = REPO / "Scripts" / "export-layers.py"
+PUBLISH_SCRIPT = REPO / "Scripts" / "publish-layers.py"
+LAYERS_DIR = REPO / "Layers"
+LAYERS_CHECK = REPO / "Tests" / "LayersCheck" / "run.sh"
+REACH_OUE_DIR = pathlib.Path.home() / "Money/styl-work/remote-ref/tools/travel-time/reach-oue"
+
+REACH_IDS = [
+    "osaka-reach",
+    "oue-reach-classes",
+    "oue-reach",
+    "oue-reach-0845",
+    "urumqi-reach",
+]
+OUE_SPECS = {
+    "oue-reach-0845": ("shapes.json", "到大経大（工作日 8:45 前到校）"),
+    "oue-reach": ("shapes_allday.json", "到大経大（正式版·全天一般用时）"),
+    "oue-reach-classes": ("shapes_classes.json", "到大経大（上课时间版·选房用）"),
+}
+OUE_GATE = (34.7498, 135.5441)
+REQUIRED_PARTS = ("坐车≤40分", "骑车路上≤20分", "步行≤15分")
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def run(cmd: list[str], expect_ok: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if expect_ok and proc.returncode != 0:
+        raise AssertionError(
+            f"command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    return proc
+
+
+def main() -> int:
+    # 1. Shebang & syntax check
+    first_line = EXPORT_SCRIPT.read_text(encoding="utf-8").splitlines()[0]
+    check(first_line == f"#!{PY}", f"unexpected shebang: {first_line!r}")
+    py_compile.compile(str(EXPORT_SCRIPT), doraise=True)
+    pub_text = PUBLISH_SCRIPT.read_text(encoding="utf-8")
+    check("HARDLOCK-1126" in pub_text, "publish-layers.py hardlock guard missing")
+    print("[1/5] shebang, syntax, and publish hardlock guard OK")
+
+    with tempfile.TemporaryDirectory(prefix="chizu-export-verify-") as tmp_str:
+        tmp = pathlib.Path(tmp_str)
+        empty_dir = tmp / "empty"
+        empty_dir.mkdir()
+
+        # 2. --only error guards (missing index.json & unknown layer id)
+        r_missing = run([PY, str(EXPORT_SCRIPT), "--out", str(empty_dir), "--only", "oue-reach"], expect_ok=False)
+        check(r_missing.returncode != 0, "--only without index.json must fail")
+        r_unknown = run([PY, str(EXPORT_SCRIPT), "--out", str(empty_dir), "--only", "no-such-layer"], expect_ok=False)
+        check(r_unknown.returncode != 0, "unknown layer id must fail")
+        print("[2/5] --only missing-index and unknown-id guards OK")
+
+        # 3. Export all 5 reach layers against a copy of Layers/
+        out_dir = tmp / "Layers"
+        shutil.copytree(LAYERS_DIR, out_dir)
+        old_index = json.loads((LAYERS_DIR / "index.json").read_text(encoding="utf-8"))
+        old_by_id = {e["id"]: e for e in old_index["layers"]}
+
+        run([PY, str(EXPORT_SCRIPT), "--out", str(out_dir), "--only", ",".join(REACH_IDS)])
+        new_index = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+        check(new_index.get("format") == 1, "index format must be 1")
+        new_by_id = {e["id"]: e for e in new_index["layers"]}
+        check(list(new_by_id.keys()) == list(old_by_id.keys()), "layer list / order drifted")
+
+        for lid, entry in new_by_id.items():
+            fpath = out_dir / entry["file"]
+            raw = fpath.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            check(sha == entry["sha256"], f"{lid}: sha256 mismatch vs index.json")
+            check(len(raw) == entry["bytes"], f"{lid}: byte count mismatch vs index.json")
+            check(sha == old_by_id[lid]["sha256"], f"{lid}: exported bytes differ from baseline Layers/{entry['file']}")
+        print(f"[3/5] exported {len(REACH_IDS)} reach layers + preserved {len(new_by_id) - len(REACH_IDS)} others; 10/10 SHA-256 verified")
+
+        # 4. Deep geometry & metadata verification for all 3 OUE layers
+        for lid, (src_name, expected_title) in OUE_SPECS.items():
+            layer = json.loads((out_dir / f"{lid}.json").read_text(encoding="utf-8"))
+            src = json.loads((REACH_OUE_DIR / src_name).read_text(encoding="utf-8"))
+            check(layer["id"] == lid, f"{lid}: id mismatch")
+            check(layer["group"] == "大阪", f"{lid}: group mismatch")
+            check(layer["title"] == expected_title, f"{lid}: title mismatch")
+            check(layer["datum"] == "wgs84", f"{lid}: datum must be wgs84")
+            check(len(layer["legend"]) == 3, f"{lid}: legend count != 3")
+            check(len(layer["points"]) == 1, f"{lid}: expected 1 gate point")
+            pt = layer["points"][0]
+            check(pt["name"] == "大経大正门", f"{lid}: gate name mismatch")
+            check((pt["lat"], pt["lon"]) == OUE_GATE, f"{lid}: gate coords mismatch")
+            reg = layer["region"]
+            check(abs(pt["lat"] - reg["lat"]) <= reg["latDelta"] / 2, f"{lid}: gate lat outside region")
+            check(abs(pt["lon"] - reg["lon"]) <= reg["lonDelta"] / 2, f"{lid}: gate lon outside region")
+
+            parts_by_name = {p["name"]: p for p in layer["parts"]}
+            check(tuple(parts_by_name.keys()) == REQUIRED_PARTS, f"{lid}: parts order/names mismatch")
+            for pname in REQUIRED_PARTS:
+                polys = parts_by_name[pname]["polygons"]
+                src_polys = src[pname]
+                check(polys == src_polys, f"{lid}/{pname}: polygons differ from source {src_name}")
+                check(len(polys) > 0, f"{lid}/{pname}: empty polygons")
+                for poly in polys:
+                    check(len(poly) >= 1, f"{lid}/{pname}: polygon missing outer ring")
+                    for ring in poly:
+                        check(len(ring) >= 3, f"{lid}/{pname}: degenerate ring (<3 pts)")
+                        for lon, lat in ring:
+                            check(134.5 <= lon <= 136.5 and 34.0 <= lat <= 35.5,
+                                  f"{lid}/{pname}: coord out of Osaka bounds ({lon}, {lat})")
+        print("[4/5] OUE layers (oue-reach-0845, oue-reach, oue-reach-classes) geometry & metadata verified")
+
+        # 5. Swift LayersCheck against freshly exported directory
+        lc = run([str(LAYERS_CHECK), str(out_dir)])
+        check("all layer checks passed" in lc.stdout, "LayersCheck did not report pass")
+        print("[5/5] Swift LayersCheck passed on freshly exported Layers dir")
+
+    print("ALL EXPORT-LAYERS CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

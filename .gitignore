@@ -4,5 +4,7 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 .claude/
+**/__pycache__/
+*.pyc
 Layers/
 Config/Local.xcconfig

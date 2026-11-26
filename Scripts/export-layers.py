@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.14
+#!/opt/homebrew/bin/python3
 """Export the computed maps as Chizu map layers.
 
     Scripts/export-layers.py [--out DIR]     # default: Layers/ next to Scripts/ (gitignored)
@@ -27,6 +27,7 @@ that lie exactly on a straight run are dropped.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -34,8 +35,6 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
-
-import numpy as np
 
 TT = os.path.expanduser("~/Money/styl-work/remote-ref/tools/travel-time")
 ZONES = os.path.join(TT, "zones", "improved")
@@ -46,12 +45,43 @@ EA_UNITS = os.path.expanduser("~/Claude/transit/tiles/ea_units.pmtiles")
 PALETTE = os.path.join(REPO, "Data", "palette", "east-asia-colors.json")
 TW_SEATS = os.path.join(REPO, "Data", "cn-tw", "tw-seats.json")
 
-sys.path.insert(0, ZONES)
-from lulc import CITY  # noqa: E402  (grid centre, cell size, datum of each zone grid)
-from render2 import RED, ORANGE, UNK, TEXT  # noqa: E402  (zone colours and legend wording)
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vectortiles  # noqa: E402  (reads the transit East-Asia map's tiles)
+
+_CITY_CACHE: dict | None = None
+
+
+def _load_city() -> dict:
+    """Read CITY constants from zones/improved/lulc.py without requiring numpy/PIL."""
+    global _CITY_CACHE
+    if _CITY_CACHE is not None:
+        return _CITY_CACHE
+    lulc_path = os.path.join(ZONES, "lulc.py")
+    with open(lulc_path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=lulc_path)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "CITY":
+                    env: dict = {}
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), lulc_path, "exec"), {"__builtins__": {"dict": dict}}, env)
+                    _CITY_CACHE = env["CITY"]
+                    return _CITY_CACHE
+    raise RuntimeError(f"CITY dict not found in {lulc_path}")
+
+
+def _load_zones_deps():
+    try:
+        import numpy as np
+    except ModuleNotFoundError as exc:
+        raise SystemExit(f"zones layer requires numpy ({exc}); use --only for reach layers") from exc
+    if ZONES not in sys.path:
+        sys.path.insert(0, ZONES)
+    try:
+        from render2 import RED, ORANGE, UNK, TEXT
+    except ModuleNotFoundError as exc:
+        raise SystemExit(f"zones layer requires render2 dependencies ({exc}); use --only for reach layers") from exc
+    return np, RED, ORANGE, UNK, TEXT
 
 # Reach map colours and legend wording, as on preview-formal.html / g25/preview.html.
 WALK, CYCLE, TRANSIT, HOME = "#1E9E4A", "#3F7FE0", "#F09300", "#FFD60A"
@@ -168,7 +198,7 @@ def polygons(mask: np.ndarray, city: str) -> list:
 
     parents = [[i for i in range(len(rs)) if i != j and contains(i, j)] for j in range(len(rs))]
     depth = [len(p) for p in parents]
-    c = CITY[city]
+    c = _load_city()[city]
     lat0 = c["centre"][0] - c["half"] * c["dlat"]
     lon0 = c["centre"][1] - c["half"] * c["dlon"]
 
@@ -209,8 +239,9 @@ def preview_title(shapes_path: str) -> str:
 
 
 def reach_osaka() -> dict:
-    s = json.load(open(REACH_OSAKA, encoding="utf-8"))
-    home = CITY["osaka"]["centre"]
+    with open(REACH_OSAKA, encoding="utf-8") as f:
+        s = json.load(f)
+    home = _load_city()["osaka"]["centre"]
     parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.18, TRANSIT, 2),
              part("骑车路上≤20分", s["骑车路上≤20分"], CYCLE, 0.18, CYCLE, 2),
              part("步行≤15分", s["步行≤15分"], WALK, 0.18, WALK, 2)]
@@ -228,9 +259,88 @@ def reach_osaka() -> dict:
     }
 
 
+REACH_OUE = os.path.join(TT, "reach-oue", "shapes.json")   # 11-06: every place -> 大経大 main gate (reach-oue/NOTES.txt)
+OUE_GATE = (34.7498, 135.5441)                               # 大経大正门 (DECISIONS D178補)
+
+
+def reach_oue() -> dict:
+    """大経大 reach map, single time: walk 15 / cycle 20 / transit 40 from each place TO the school's main gate, transit
+    arriving by 08:45 on Wed 2026-11-11 (Apple's recommended route, time = 08:45 - leave). Shapes copied point for point."""
+    with open(REACH_OUE, encoding="utf-8") as f:
+        s = json.load(f)
+    parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.18, TRANSIT, 2),
+             part("骑车路上≤20分", s["骑车路上≤20分"], CYCLE, 0.18, CYCLE, 2),
+             part("步行≤15分", s["步行≤15分"], WALK, 0.18, WALK, 2)]
+    return {
+        "id": "oue-reach-0845", "group": "大阪", "title": "到大経大（工作日 8:45 前到校）", "datum": "wgs84",
+        "updated": mtime(REACH_OUE),
+        "source": f"苹果地图用时（从各处到大経大正门；坐车按周三 8:45 前到校、苹果推荐路线的出门时刻）· 算于 {mtime(REACH_OUE)}",
+        "legend": [{"color": WALK, "text": "步行 15 分"},
+                   {"color": CYCLE, "text": "骑车 20 分（另需取车停车约 5 分）"},
+                   {"color": TRANSIT, "text": "坐车 40 分（工作日 8:45 前到校）"}],
+        "notes": ["只算早上 8:45 前到校这一个时刻；全天一般用时版在做", "河面、海面不涂（按卫星土地分类图扣掉）"],
+        "parts": parts,
+        "points": [{"name": "大経大正门", "lat": OUE_GATE[0], "lon": OUE_GATE[1], "color": HOME}],
+        "region": region(parts),
+    }
+
+
+REACH_OUE_ALLDAY = os.path.join(TT, "reach-oue", "shapes_allday.json")   # 11-06: reach-oue/allday.py + contour_allday.py
+
+
+def reach_oue_allday() -> dict:
+    """大経大 reach map, the formal kind: walk 15 / cycle 20 / transit 40 from each place TO the main gate; transit = D208
+    all-day typical time (weighted median over every ready minute, weekday 2026-11-11 + Sunday 2026-11-08), 50 m cells,
+    sequential sampling with each cell's own Apple answers (reach-oue/NOTES.txt). Shapes copied point for point."""
+    with open(REACH_OUE_ALLDAY, encoding="utf-8") as f:
+        s = json.load(f)
+    parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.18, TRANSIT, 2),
+             part("骑车路上≤20分", s["骑车路上≤20分"], CYCLE, 0.18, CYCLE, 2),
+             part("步行≤15分", s["步行≤15分"], WALK, 0.18, WALK, 2)]
+    return {
+        "id": "oue-reach", "group": "大阪", "title": "到大経大（正式版·全天一般用时）", "datum": "wgs84",
+        "updated": mtime(REACH_OUE_ALLDAY),
+        "source": f"苹果地图用时（从各处到大経大正门；坐车按工作日 11-11 和周日 11-08 全天一般用时取中位，50 米格）· 算于 {mtime(REACH_OUE_ALLDAY)}",
+        "legend": [{"color": WALK, "text": "步行 15 分"},
+                   {"color": CYCLE, "text": "骑车 20 分（另需取车停车约 5 分）"},
+                   {"color": TRANSIT, "text": "坐车 40 分（全天一般用时）"}],
+        "notes": ["河面、海面不涂（按卫星土地分类图扣掉）"],
+        "parts": parts,
+        "points": [{"name": "大経大正门", "lat": OUE_GATE[0], "lon": OUE_GATE[1], "color": HOME}],
+        "region": region(parts),
+    }
+
+
+REACH_OUE_CLASSES = os.path.join(TT, "reach-oue", "shapes_classes.json")   # 11-06: make_classes.sh + combine_classes.py
+
+
+def reach_oue_classes() -> dict:
+    """大経大 reach map, class-time version (what 双子星 chose for him, 11-06): transit = weekday, arrive at the main gate
+    15 min before each of 1-5限 (8:45 / 10:30 / 12:45 / 14:30 / 16:15), inside when the 4th smallest of the five times <= 40
+    and the slowest <= 45. Walking / cycling as the other 大経大 layers. Shapes copied point for point."""
+    with open(REACH_OUE_CLASSES, encoding="utf-8") as f:
+        s = json.load(f)
+    parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.18, TRANSIT, 2),
+             part("骑车路上≤20分", s["骑车路上≤20分"], CYCLE, 0.18, CYCLE, 2),
+             part("步行≤15分", s["步行≤15分"], WALK, 0.18, WALK, 2)]
+    return {
+        "id": "oue-reach-classes", "group": "大阪", "title": "到大経大（上课时间版·选房用）", "datum": "wgs84",
+        "updated": mtime(REACH_OUE_CLASSES),
+        "source": f"苹果地图用时（从各处到大経大正门；坐车按工作日 1–5 限各提前 15 分到校，五次里第 4 快的 ≤40 分且最慢的 ≤45 分）· 算于 {mtime(REACH_OUE_CLASSES)}",
+        "legend": [{"color": WALK, "text": "步行 15 分"},
+                   {"color": CYCLE, "text": "骑车 20 分（另需取车停车约 5 分）"},
+                   {"color": TRANSIT, "text": "坐车 40 分（工作日上课时间）"}],
+        "notes": ["河面、海面不涂（按卫星土地分类图扣掉）", "选房按这一张：周日和傍晚下班高峰跟上学无关，只算上课时间"],
+        "parts": parts,
+        "points": [{"name": "大経大正门", "lat": OUE_GATE[0], "lon": OUE_GATE[1], "color": HOME}],
+        "region": region(parts),
+    }
+
+
 def reach_urumqi() -> dict:
-    s = json.load(open(REACH_URUMQI, encoding="utf-8"))
-    home = CITY["urumqi"]["centre"]
+    with open(REACH_URUMQI, encoding="utf-8") as f:
+        s = json.load(f)
+    home = _load_city()["urumqi"]["centre"]
     parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.2, TRANSIT, 2),
              part("步行≤15分", s["步行≤15分"], WALK, 0.2, WALK, 2)]
     return {
@@ -246,7 +356,8 @@ def reach_urumqi() -> dict:
 
 
 def zones(city: str, kind: str) -> dict:
-    c = CITY[city]
+    np, _red, _orange, _unk, TEXT = _load_zones_deps()
+    c = _load_city()[city]
     path = os.path.join(ZONES, "data", f"cls_{city}.npz")
     C = np.load(path)
     Z = json.load(open(os.path.join(ZONES, "data", f"zones2_{city}.json"), encoding="utf-8"))
@@ -640,6 +751,9 @@ def cn_tw() -> dict:
 
 BUILDERS = {
     "osaka-reach": reach_osaka,
+    "oue-reach-classes": reach_oue_classes,
+    "oue-reach": reach_oue_allday,
+    "oue-reach-0845": reach_oue,
     "osaka-zones-place": lambda: zones("osaka", "place"),
     "osaka-zones-home": lambda: zones("osaka", "home"),
     "urumqi-reach": reach_urumqi,
