@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.14
+#!/opt/homebrew/bin/python3
 """Upload the exported map layers to the relay's COS bucket, where Chizu reads them.
 
     Scripts/export-layers.py                 # writes Layers/
