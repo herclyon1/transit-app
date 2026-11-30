@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """核对東亜配色：① 每个色是不是该国国旗的主色 ② 真正接壤的邻国之间分不分得开。
    色差用 CIE76 ΔE（Lab 空间），ΔE<15 在地图上就容易看混。"""
-import re, math, json, sys
+import math, json, os
 
-src=open("/home/user/-transit/quiz/map.html",encoding="utf-8").read()
-m=re.search(r'const EAC=\[(.*?)\];', src, re.S)
-pairs=re.findall(r'"([A-Z]{3})","(#[0-9A-Fa-f]{6})"', m.group(1))
-rus=re.search(r'const RUS="(#[0-9A-Fa-f]{6})"', src).group(1)
-pal=dict(pairs); pal["RUS"]=rus
+# 读 Chizu 自己的配色真源（CLAUDE.md 指定的 east-asia-colors.json，与本脚本同目录）；
+# 原来写死的 /home/user/-transit/quiz/map.html 是旧云端环境路径，本机不存在
+_here=os.path.dirname(os.path.abspath(__file__))
+pal={k:v["hex"] for k,v in json.load(open(os.path.join(_here,"east-asia-colors.json"),encoding="utf-8"))["colors"].items()}
 
 def lab(h):
     r,g,b=[int(h[i:i+2],16)/255 for i in (1,3,5)]

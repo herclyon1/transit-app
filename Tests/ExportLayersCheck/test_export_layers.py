@@ -69,9 +69,11 @@ def main() -> int:
     first_line = EXPORT_SCRIPT.read_text(encoding="utf-8").splitlines()[0]
     check(first_line == f"#!{PY}", f"unexpected shebang: {first_line!r}")
     py_compile.compile(str(EXPORT_SCRIPT), doraise=True)
-    pub_text = PUBLISH_SCRIPT.read_text(encoding="utf-8")
-    check("HARDLOCK-1126" in pub_text, "publish-layers.py hardlock guard missing")
-    print("[1/5] shebang, syntax, and publish hardlock guard OK")
+    # 11-26 硬锁（HARDLOCK-1126）是中继那次全停的标记，scripts/mac 已撤掉，publish-layers.py 从没挂过；改核它的 shebang 与语法
+    pub_first = PUBLISH_SCRIPT.read_text(encoding="utf-8").splitlines()[0]
+    check(pub_first == f"#!{PY}", f"unexpected publish-layers.py shebang: {pub_first!r}")
+    py_compile.compile(str(PUBLISH_SCRIPT), doraise=True)
+    print("[1/5] shebang and syntax OK (export-layers.py, publish-layers.py)")
 
     with tempfile.TemporaryDirectory(prefix="chizu-export-verify-") as tmp_str:
         tmp = pathlib.Path(tmp_str)
