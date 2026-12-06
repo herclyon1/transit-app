@@ -1,4 +1,3 @@
-import MapKit
 import SwiftUI
 
 /// The layer list: a toggle per computed map, grouped by city, each with the

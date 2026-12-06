@@ -238,25 +238,42 @@ def preview_title(shapes_path: str) -> str:
     return m.group(1)
 
 
-def reach_osaka() -> dict:
-    with open(REACH_OSAKA, encoding="utf-8") as f:
+def place(name: str, latlon) -> dict:
+    """A home or start marker at (lat, lon)."""
+    return {"name": name, "lat": latlon[0], "lon": latlon[1], "color": HOME}
+
+
+def osaka_legend(transit: str) -> list:
+    """Legend of an Osaka reach layer; `transit` says which transit time it is."""
+    return [{"color": WALK, "text": "步行 15 分"},
+            {"color": CYCLE, "text": "骑车 20 分（另需取车停车约 5 分）"},
+            {"color": TRANSIT, "text": f"坐车 40 分（{transit}）"}]
+
+
+def reach(lid: str, group: str, title: str, datum: str, path: str, source: str, legend: list, notes: list,
+          point: dict, kinds=(("坐车≤40分", TRANSIT), ("骑车路上≤20分", CYCLE), ("步行≤15分", WALK)),
+          opacity: float = 0.18) -> dict:
+    """A reach layer from a shapes.json: each kind of shape (drawn in this order) copied point for point.
+    `source` is the source line up to its " · 算于 <mtime>" ending."""
+    with open(path, encoding="utf-8") as f:
         s = json.load(f)
-    home = _load_city()["osaka"]["centre"]
-    parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.18, TRANSIT, 2),
-             part("骑车路上≤20分", s["骑车路上≤20分"], CYCLE, 0.18, CYCLE, 2),
-             part("步行≤15分", s["步行≤15分"], WALK, 0.18, WALK, 2)]
+    parts = [part(k, s[k], colour, opacity, colour, 2) for k, colour in kinds]
     return {
-        "id": "osaka-reach", "group": "大阪", "title": "从家出发（正式版）", "datum": "wgs84",
-        "updated": mtime(REACH_OSAKA),
-        "source": f"苹果地图用时（步行、骑车、坐车全天一般用时取中位）· 算于 {mtime(REACH_OSAKA)}",
-        "legend": [{"color": WALK, "text": "步行 15 分"},
-                   {"color": CYCLE, "text": "骑车 20 分（另需取车停车约 5 分）"},
-                   {"color": TRANSIT, "text": "坐车 40 分（全天一般用时）"}],
-        "notes": [],
+        "id": lid, "group": group, "title": title, "datum": datum,
+        "updated": mtime(path),
+        "source": f"{source}· 算于 {mtime(path)}",
+        "legend": legend,
+        "notes": notes,
         "parts": parts,
-        "points": [{"name": "家", "lat": home[0], "lon": home[1], "color": HOME}],
+        "points": [point],
         "region": region(parts),
     }
+
+
+def reach_osaka() -> dict:
+    return reach("osaka-reach", "大阪", "从家出发（正式版）", "wgs84", REACH_OSAKA,
+                 "苹果地图用时（步行、骑车、坐车全天一般用时取中位）", osaka_legend("全天一般用时"), [],
+                 place("家", _load_city()["osaka"]["centre"]))
 
 
 REACH_OUE = os.path.join(TT, "reach-oue", "shapes.json")   # 11-06: every place -> 大経大 main gate (reach-oue/NOTES.txt)
@@ -266,23 +283,11 @@ OUE_GATE = (34.7498, 135.5441)                               # 大経大正门 (
 def reach_oue() -> dict:
     """大経大 reach map, single time: walk 15 / cycle 20 / transit 40 from each place TO the school's main gate, transit
     arriving by 08:45 on Wed 2026-11-11 (Apple's recommended route, time = 08:45 - leave). Shapes copied point for point."""
-    with open(REACH_OUE, encoding="utf-8") as f:
-        s = json.load(f)
-    parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.18, TRANSIT, 2),
-             part("骑车路上≤20分", s["骑车路上≤20分"], CYCLE, 0.18, CYCLE, 2),
-             part("步行≤15分", s["步行≤15分"], WALK, 0.18, WALK, 2)]
-    return {
-        "id": "oue-reach-0845", "group": "大阪", "title": "到大経大（工作日 8:45 前到校）", "datum": "wgs84",
-        "updated": mtime(REACH_OUE),
-        "source": f"苹果地图用时（从各处到大経大正门；坐车按周三 8:45 前到校、苹果推荐路线的出门时刻）· 算于 {mtime(REACH_OUE)}",
-        "legend": [{"color": WALK, "text": "步行 15 分"},
-                   {"color": CYCLE, "text": "骑车 20 分（另需取车停车约 5 分）"},
-                   {"color": TRANSIT, "text": "坐车 40 分（工作日 8:45 前到校）"}],
-        "notes": ["只算早上 8:45 前到校这一个时刻；全天一般用时版在做", "河面、海面不涂（按卫星土地分类图扣掉）"],
-        "parts": parts,
-        "points": [{"name": "大経大正门", "lat": OUE_GATE[0], "lon": OUE_GATE[1], "color": HOME}],
-        "region": region(parts),
-    }
+    return reach("oue-reach-0845", "大阪", "到大経大（工作日 8:45 前到校）", "wgs84", REACH_OUE,
+                 "苹果地图用时（从各处到大経大正门；坐车按周三 8:45 前到校、苹果推荐路线的出门时刻）",
+                 osaka_legend("工作日 8:45 前到校"),
+                 ["只算早上 8:45 前到校这一个时刻；全天一般用时版在做", "河面、海面不涂（按卫星土地分类图扣掉）"],
+                 place("大経大正门", OUE_GATE))
 
 
 REACH_OUE_ALLDAY = os.path.join(TT, "reach-oue", "shapes_allday.json")   # 11-06: reach-oue/allday.py + contour_allday.py
@@ -292,23 +297,10 @@ def reach_oue_allday() -> dict:
     """大経大 reach map, the formal kind: walk 15 / cycle 20 / transit 40 from each place TO the main gate; transit = D208
     all-day typical time (weighted median over every ready minute, weekday 2026-11-11 + Sunday 2026-11-08), 50 m cells,
     sequential sampling with each cell's own Apple answers (reach-oue/NOTES.txt). Shapes copied point for point."""
-    with open(REACH_OUE_ALLDAY, encoding="utf-8") as f:
-        s = json.load(f)
-    parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.18, TRANSIT, 2),
-             part("骑车路上≤20分", s["骑车路上≤20分"], CYCLE, 0.18, CYCLE, 2),
-             part("步行≤15分", s["步行≤15分"], WALK, 0.18, WALK, 2)]
-    return {
-        "id": "oue-reach", "group": "大阪", "title": "到大経大（正式版·全天一般用时）", "datum": "wgs84",
-        "updated": mtime(REACH_OUE_ALLDAY),
-        "source": f"苹果地图用时（从各处到大経大正门；坐车按工作日 11-11 和周日 11-08 全天一般用时取中位，50 米格）· 算于 {mtime(REACH_OUE_ALLDAY)}",
-        "legend": [{"color": WALK, "text": "步行 15 分"},
-                   {"color": CYCLE, "text": "骑车 20 分（另需取车停车约 5 分）"},
-                   {"color": TRANSIT, "text": "坐车 40 分（全天一般用时）"}],
-        "notes": ["河面、海面不涂（按卫星土地分类图扣掉）"],
-        "parts": parts,
-        "points": [{"name": "大経大正门", "lat": OUE_GATE[0], "lon": OUE_GATE[1], "color": HOME}],
-        "region": region(parts),
-    }
+    return reach("oue-reach", "大阪", "到大経大（正式版·全天一般用时）", "wgs84", REACH_OUE_ALLDAY,
+                 "苹果地图用时（从各处到大経大正门；坐车按工作日 11-11 和周日 11-08 全天一般用时取中位，50 米格）",
+                 osaka_legend("全天一般用时"), ["河面、海面不涂（按卫星土地分类图扣掉）"],
+                 place("大経大正门", OUE_GATE))
 
 
 REACH_OUE_CLASSES = os.path.join(TT, "reach-oue", "shapes_classes.json")   # 11-06: make_classes.sh + combine_classes.py
@@ -318,41 +310,20 @@ def reach_oue_classes() -> dict:
     """大経大 reach map, class-time version (what 双子星 chose for him, 11-06): transit = weekday, arrive at the main gate
     15 min before each of 1-5限 (8:45 / 10:30 / 12:45 / 14:30 / 16:15), inside when the 4th smallest of the five times <= 40
     and the slowest <= 45. Walking / cycling as the other 大経大 layers. Shapes copied point for point."""
-    with open(REACH_OUE_CLASSES, encoding="utf-8") as f:
-        s = json.load(f)
-    parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.18, TRANSIT, 2),
-             part("骑车路上≤20分", s["骑车路上≤20分"], CYCLE, 0.18, CYCLE, 2),
-             part("步行≤15分", s["步行≤15分"], WALK, 0.18, WALK, 2)]
-    return {
-        "id": "oue-reach-classes", "group": "大阪", "title": "到大経大（上课时间版·选房用）", "datum": "wgs84",
-        "updated": mtime(REACH_OUE_CLASSES),
-        "source": f"苹果地图用时（从各处到大経大正门；坐车按工作日 1–5 限各提前 15 分到校，五次里第 4 快的 ≤40 分且最慢的 ≤45 分）· 算于 {mtime(REACH_OUE_CLASSES)}",
-        "legend": [{"color": WALK, "text": "步行 15 分"},
-                   {"color": CYCLE, "text": "骑车 20 分（另需取车停车约 5 分）"},
-                   {"color": TRANSIT, "text": "坐车 40 分（工作日上课时间）"}],
-        "notes": ["河面、海面不涂（按卫星土地分类图扣掉）", "选房按这一张：周日和傍晚下班高峰跟上学无关，只算上课时间"],
-        "parts": parts,
-        "points": [{"name": "大経大正门", "lat": OUE_GATE[0], "lon": OUE_GATE[1], "color": HOME}],
-        "region": region(parts),
-    }
+    return reach("oue-reach-classes", "大阪", "到大経大（上课时间版·选房用）", "wgs84", REACH_OUE_CLASSES,
+                 "苹果地图用时（从各处到大経大正门；坐车按工作日 1–5 限各提前 15 分到校，五次里第 4 快的 ≤40 分且最慢的 ≤45 分）",
+                 osaka_legend("工作日上课时间"),
+                 ["河面、海面不涂（按卫星土地分类图扣掉）", "选房按这一张：周日和傍晚下班高峰跟上学无关，只算上课时间"],
+                 place("大経大正门", OUE_GATE))
 
 
 def reach_urumqi() -> dict:
-    with open(REACH_URUMQI, encoding="utf-8") as f:
-        s = json.load(f)
-    home = _load_city()["urumqi"]["centre"]
-    parts = [part("坐车≤40分", s["坐车≤40分"], TRANSIT, 0.2, TRANSIT, 2),
-             part("步行≤15分", s["步行≤15分"], WALK, 0.2, WALK, 2)]
-    return {
-        "id": "urumqi-reach", "group": "乌鲁木齐", "title": preview_title(REACH_URUMQI), "datum": "gcj02",
-        "updated": mtime(REACH_URUMQI),
-        "source": f"苹果地图（中国）推荐路线，10-21 周三全天 · 算于 {mtime(REACH_URUMQI)}",
-        "legend": [{"color": WALK, "text": "走路 15 分钟"}, {"color": TRANSIT, "text": "坐车 40 分钟"}],
-        "notes": ["苹果推荐路线；工作日首班到末班每 30 分钟问一次，按出门人数加权取中位"],
-        "parts": parts,
-        "points": [{"name": "起点", "lat": home[0], "lon": home[1], "color": HOME}],
-        "region": region(parts),
-    }
+    return reach("urumqi-reach", "乌鲁木齐", preview_title(REACH_URUMQI), "gcj02", REACH_URUMQI,
+                 "苹果地图（中国）推荐路线，10-21 周三全天 ",
+                 [{"color": WALK, "text": "走路 15 分钟"}, {"color": TRANSIT, "text": "坐车 40 分钟"}],
+                 ["苹果推荐路线；工作日首班到末班每 30 分钟问一次，按出门人数加权取中位"],
+                 place("起点", _load_city()["urumqi"]["centre"]),
+                 kinds=(("坐车≤40分", TRANSIT), ("步行≤15分", WALK)), opacity=0.2)
 
 
 def zones(city: str, kind: str) -> dict:
@@ -390,12 +361,17 @@ def zones(city: str, kind: str) -> dict:
         "legend": legend,
         "notes": [n.strip() for n in T["notes"]],
         "parts": parts,
-        "points": [{"name": "家" if city == "osaka" else "起点", "lat": home[0], "lon": home[1], "color": HOME}],
+        "points": [place("家" if city == "osaka" else "起点", home)],
         "region": region(parts[2:] or parts),
     }
 
 
 # ---------------------------------------------------------------- Taiwan and the mainland
+
+def mercator(lon: float, lat: float) -> tuple[float, float]:
+    """Web Mercator position as a fraction of the world's width (x east, y down from the north edge)."""
+    return (lon + 180) / 360, (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2
+
 
 def ea_units(z: int, groups: set[str], bbox: tuple[float, float, float, float]):
     """The transit East-Asia map's first-level divisions of these countries, read back from its
@@ -411,14 +387,13 @@ def ea_units(z: int, groups: set[str], bbox: tuple[float, float, float, float]):
 
     tiles = vectortiles.PMTiles(EA_UNITS)
     w, s, e, n = bbox
-    tx = lambda lon: int((lon + 180) / 360 * 2 ** z)
-    ty = lambda lat: int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * 2 ** z)
+    (x0, y0), (x1, y1) = mercator(w, n), mercator(e, s)
     pieces: dict = {}
     disputes: dict = {}
     group: dict = {}
     labels: dict = {}
-    for x in range(tx(w), tx(e) + 1):
-        for y in range(ty(n), ty(s) + 1):
+    for x in range(int(x0 * 2 ** z), int(x1 * 2 ** z) + 1):
+        for y in range(int(y0 * 2 ** z), int(y1 * 2 ** z) + 1):
             t = tiles.tile(z, x, y)
             if t is None:
                 continue
@@ -459,6 +434,11 @@ def polygons_of(geom) -> list:
     if geom.geom_type == "Polygon":
         return [geom]
     return [g for g in getattr(geom, "geoms", []) for g in polygons_of(g)]
+
+
+def rings_of(poly, f=tuple) -> list:
+    """A shapely polygon's outline then its holes, each without the closing point, every point mapped by f."""
+    return [[f(p) for p in list(r.coords)[:-1]] for r in [poly.exterior, *poly.interiors]]
 
 
 def douglas_peucker(pts: list, tol: float) -> list:
@@ -586,7 +566,7 @@ def chain(arcs: list) -> list:
 
 def darker(hex_colour: str, f: float) -> str:
     v = int(hex_colour.lstrip("#"), 16)
-    return "#%02X%02X%02X" % tuple(round(((v >> s) & 0xFF) * f) for s in (16, 8, 0))
+    return hexrgb(tuple(round(((v >> s) & 0xFF) * f) for s in (16, 8, 0)))
 
 
 def cn_tw() -> dict:
@@ -618,7 +598,8 @@ def cn_tw() -> dict:
         return [round(lon, 5), round(lat, 5)]
 
     def world_xy(lon, lat):
-        return ((lon + 180) / 360 * world, (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * world)
+        x, y = mercator(lon, lat)
+        return x * world, y * world
 
     # Fine where both coasts of the strait are seen up close (Fujian, eastern Guangdong, southern
     # Zhejiang, Taiwan and its islands), medium for the rest of the south-east coast that shares
@@ -638,13 +619,7 @@ def cn_tw() -> dict:
             return MEDIUM
         return COARSE
 
-    shapes = {}
-    for name, (grp, geom) in units.items():
-        polys = []
-        for poly in polygons_of(geom):
-            rings = [list(poly.exterior.coords)[:-1]] + [list(i.coords)[:-1] for i in poly.interiors]
-            polys.append(rings)
-        shapes[name] = polys
+    shapes = {name: [rings_of(poly) for poly in polygons_of(geom)] for name, (grp, geom) in units.items()}
     simple, arcs = simplify_shared(shapes, tolerance)
 
     # Drop specks: mainland islets under 2 km2 away from the strait (0.1 km2 near it); keep
@@ -670,9 +645,7 @@ def cn_tw() -> dict:
                                      if units[n][0] == grp for r in polys])) for grp in ("CHN", "TWN")}
 
     def country(grp):
-        return [[[lonlat(p) for p in list(poly.exterior.coords)[:-1]]] +
-                [[lonlat(p) for p in list(i.coords)[:-1]] for i in poly.interiors]
-                for poly in polygons_of(union[grp])]
+        return [rings_of(poly, lonlat) for poly in polygons_of(union[grp])]
 
     def divisions(grp):
         """Borders between divisions of the country; shores belong to the country outline. Where two
@@ -694,7 +667,7 @@ def cn_tw() -> dict:
         if "CHN" not in p.get("de_facto", "") and "中国" not in p.get("note", ""):
             continue
         for poly in polygons_of(geom.simplify(COARSE)):
-            disputed.append([[lonlat(q) for q in list(poly.exterior.coords)[:-1]]])
+            disputed.append(rings_of(poly, lonlat)[:1])
         c = geom.representative_point()
         claim_points.append({"name": f"{dn}（{p['note']}）", "lat": lonlat((c.x, c.y))[1],
                              "lon": lonlat((c.x, c.y))[0], "color": "#5A5A5A", "kind": "area"})
@@ -764,9 +737,8 @@ BUILDERS = {
 
 
 def main() -> None:
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=os.path.join(here, "Layers"))
+    ap.add_argument("--out", default=os.path.join(REPO, "Layers"))
     ap.add_argument("--only", help="comma-separated layer ids to rebuild; every other layer already in "
                                    "OUT/index.json is kept byte for byte (its file must match its SHA-256)")
     a = ap.parse_args()

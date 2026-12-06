@@ -165,13 +165,14 @@ enum LayerGeometry {
     static func layer(_ file: LayerFile) -> MapLayer {
         var shapes: [LayerShape] = []
         var lines: [LayerLine] = []
+        func coordinates(_ list: [[Double]]) -> [CLLocationCoordinate2D] {
+            list.compactMap { $0.count == 2 ? coordinate(lon: $0[0], lat: $0[1], datum: file.datum) : nil }
+        }
         for (p, part) in file.parts.enumerated() {
             let fill = color(part.fill), stroke = color(part.stroke)
             let dash = (part.dash ?? []).map { CGFloat($0) }
             for (i, polygon) in part.polygons.enumerated() {
-                let rings = polygon.map { ring in
-                    ring.compactMap { $0.count == 2 ? coordinate(lon: $0[0], lat: $0[1], datum: file.datum) : nil }
-                }
+                let rings = polygon.map(coordinates)
                 guard let outline = rings.first, outline.count >= 3 else { continue }
                 let holes = rings.dropFirst().filter { $0.count >= 3 }.map { MKPolygon(coordinates: $0, count: $0.count) }
                 shapes.append(LayerShape(
@@ -183,7 +184,7 @@ enum LayerGeometry {
                 ))
             }
             for (i, line) in (part.lines ?? []).enumerated() {
-                let coords = line.compactMap { $0.count == 2 ? coordinate(lon: $0[0], lat: $0[1], datum: file.datum) : nil }
+                let coords = coordinates(line)
                 guard coords.count >= 2, part.lineWidth > 0 else { continue }
                 lines.append(LayerLine(
                     id: "\(file.id)/\(p)/line\(i)",
@@ -291,22 +292,26 @@ final class LayerStore {
         #endif
     }
 
+    private var visibleLayers: [MapLayer] {
+        layers.filter { enabled.contains($0.id) }
+    }
+
     var visibleShapes: [LayerShape] {
-        layers.filter { enabled.contains($0.id) }.flatMap(\.shapes)
+        visibleLayers.flatMap(\.shapes)
     }
 
     var wantsMutedBase: Bool {
-        layers.contains { enabled.contains($0.id) && $0.mutedBase }
+        visibleLayers.contains { $0.mutedBase }
     }
 
     var visibleLines: [LayerLine] {
-        layers.filter { enabled.contains($0.id) }.flatMap(\.lines)
+        visibleLayers.flatMap(\.lines)
     }
 
     var visiblePoints: [LayerPoint] {
         // One marker per place even when several layers of the same city are on.
         var seen = Set<String>()
-        return layers.filter { enabled.contains($0.id) }.flatMap(\.points).filter { p in
+        return visibleLayers.flatMap(\.points).filter { p in
             seen.insert("\(p.name) \(p.coordinate.latitude) \(p.coordinate.longitude)").inserted
         }
     }
@@ -374,10 +379,15 @@ final class LayerStore {
         layers = built
     }
 
+    /// The index.json cached in `dir`; nil when missing or unreadable.
+    nonisolated private static func cachedIndex(in dir: URL) -> LayerIndex? {
+        (try? Data(contentsOf: dir.appendingPathComponent("index.json")))
+            .flatMap { try? JSONDecoder().decode(LayerIndex.self, from: $0) }
+    }
+
     /// The layer files the cached index lists, decoded (unreadable ones skipped).
     nonisolated static func cached(in dir: URL) -> [LayerFile] {
-        guard let data = try? Data(contentsOf: dir.appendingPathComponent("index.json")),
-              let index = try? JSONDecoder().decode(LayerIndex.self, from: data) else { return [] }
+        guard let index = cachedIndex(in: dir) else { return [] }
         return index.layers.compactMap { entry in
             guard let d = try? Data(contentsOf: dir.appendingPathComponent(entry.file)) else { return nil }
             return try? JSONDecoder().decode(LayerFile.self, from: d)
@@ -393,8 +403,7 @@ final class LayerStore {
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let indexData = try await fetch(indexURL)
         let index = try JSONDecoder().decode(LayerIndex.self, from: indexData)
-        let oldIndex = (try? Data(contentsOf: directory.appendingPathComponent("index.json")))
-            .flatMap { try? JSONDecoder().decode(LayerIndex.self, from: $0) }
+        let oldIndex = cachedIndex(in: directory)
         if oldIndex.map({ $0.layers == index.layers }) == true,
            index.layers.allSatisfy({ fm.fileExists(atPath: directory.appendingPathComponent($0.file).path) }) {
             return false

@@ -28,6 +28,12 @@ import os
 // of it), and keeps a
 // per-identifier ledger in a file shared by every running Chizu.
 
+/// Bilinear mix of a cell's corner values a (u 0, w 0), b (1, 0), c (0, 1)
+/// and d (1, 1) at (u, w).
+private func bilinearMix(_ a: Double, _ b: Double, _ c: Double, _ d: Double, u: Double, w: Double) -> Double {
+    a * (1 - u) * (1 - w) + b * u * (1 - w) + c * (1 - u) * w + d * u * w
+}
+
 // MARK: - Grid
 
 /// A square grid centred on the origin. Coarse nodes sit at every
@@ -56,8 +62,12 @@ struct TransitGrid: Sendable {
     init(origin: GeoPoint) {
         self.origin = origin
         half = Int((Self.radiusKm / Self.spacingKm).rounded(.up)) + 1
-        latStep = Self.spacingKm / 111.32
-        lonStep = Self.spacingKm / (111.32 * cos(origin.latitude * .pi / 180))
+        (latStep, lonStep) = Self.degrees(km: Self.spacingKm, atLatitude: origin.latitude)
+    }
+
+    /// Degrees of latitude and of longitude that `km` spans at a latitude.
+    static func degrees(km: Double, atLatitude latitude: Double) -> (lat: Double, lon: Double) {
+        (km / 111.32, km / (111.32 * cos(latitude * .pi / 180)))
     }
 
     /// Nodes per side of the fine grid.
@@ -161,7 +171,7 @@ struct TransitField: Sendable {
             let bx = min(ax + s, last), by = min(ay + s, last)
             guard let a = known(ax, ay), let b = known(bx, ay), let c = known(ax, by), let d = known(bx, by) else { continue }
             let u = Double(x - ax) / Double(s), w = Double(y - ay) / Double(s)
-            return a * (1 - u) * (1 - w) + b * u * (1 - w) + c * (1 - u) * w + d * u * w
+            return bilinearMix(a, b, c, d, u: u, w: w)
         }
         return Self.overLimit // not reached: coarse corners are always known
     }
@@ -230,6 +240,22 @@ struct TransitField: Sendable {
         return counts
     }
 
+    /// Answered fine nodes row by row (south first): minutes, or nil for
+    /// no route.
+    var answeredNodes: [(x: Int, y: Int, minutes: Double?)] {
+        var nodes: [(x: Int, y: Int, minutes: Double?)] = []
+        for y in 0 ..< grid.size {
+            for x in 0 ..< grid.size {
+                switch self[x, y] {
+                case let .minutes(m): nodes.append((x, y, m))
+                case .noRoute: nodes.append((x, y, nil))
+                default: break
+                }
+            }
+        }
+        return nodes
+    }
+
     /// Pieces and holes smaller than this are dropped: they read as
     /// speckle, not as reach.
     static let minPieceKm2 = 1.0
@@ -282,18 +308,15 @@ struct OuterField: Sendable {
         return (dx * dx + dy * dy).squareRoot() * d
     }
 
-    func coordinate(i: Int, j: Int) -> GeoPoint {
-        let fx = Double((i - 2 * k) * Self.halfStep + grid.centre)
-        let fy = Double((j - 2 * k) * Self.halfStep + grid.centre)
-        return grid.coordinate(x: fx, y: fy)
+    /// The main grid's fine index of a half-lattice node (outside the main
+    /// grid's box when the node is).
+    func mainNode(i: Int, j: Int) -> (x: Int, y: Int) {
+        ((i - 2 * k) * Self.halfStep + grid.centre, (j - 2 * k) * Self.halfStep + grid.centre)
     }
 
-    /// True when the node lies inside the main grid's box, which the main
-    /// grid already covers at full density.
-    func insideMainGrid(i: Int, j: Int) -> Bool {
-        let fx = (i - 2 * k) * Self.halfStep + grid.centre
-        let fy = (j - 2 * k) * Self.halfStep + grid.centre
-        return fx >= 0 && fy >= 0 && fx < grid.size && fy < grid.size
+    func coordinate(i: Int, j: Int) -> GeoPoint {
+        let n = mainNode(i: i, j: j)
+        return grid.coordinate(x: Double(n.x), y: Double(n.y))
     }
 
     /// ~4 km nodes between the main grid's radius and 45 km.
@@ -318,9 +341,8 @@ struct OuterField: Sendable {
         for j in stride(from: 0, to: count, by: 2) {
             for i in stride(from: 0, to: count, by: 2) {
                 if distanceKm(i: i, j: j) <= TransitGrid.radiusKm {
-                    let fx = (i - 2 * k) * Self.halfStep + grid.centre
-                    let fy = (j - 2 * k) * Self.halfStep + grid.centre
-                    if case let .minutes(m) = inner[fx, fy] { v[j * count + i] = m }
+                    let n = mainNode(i: i, j: j)
+                    if case let .minutes(m) = inner[n.x, n.y] { v[j * count + i] = m }
                 } else if case let .minutes(m) = self[i, j] {
                     v[j * count + i] = m
                 }
@@ -353,7 +375,7 @@ struct OuterField: Sendable {
         let w = Double(ry - j0 * Self.halfStep) / Double(Self.halfStep)
         let a = v[j0 * count + i0], b = v[j0 * count + i0 + 1]
         let c = v[(j0 + 1) * count + i0], d = v[(j0 + 1) * count + i0 + 1]
-        return a * (1 - u) * (1 - w) + b * u * (1 - w) + c * (1 - u) * w + d * u * w
+        return bilinearMix(a, b, c, d, u: u, w: w)
     }
 }
 
@@ -465,7 +487,7 @@ struct ReachRaster: Sendable {
         let x0 = Int(x), y0 = Int(y), u = x - Double(x0), w = y - Double(y0)
         let a = values[y0 * size + x0], b = values[y0 * size + x0 + 1]
         let c = values[(y0 + 1) * size + x0], d = values[(y0 + 1) * size + x0 + 1]
-        return a * (1 - u) * (1 - w) + b * u * (1 - w) + c * (1 - u) * w + d * u * w
+        return bilinearMix(a, b, c, d, u: u, w: w)
     }
 
     /// One ring per level (20, 25, 30, 35), innermost first. Far pieces (an area
@@ -840,9 +862,14 @@ struct LedgerStore: Sendable {
 
     private var lock: FileLock { FileLock(path: url.path + ".lock") }
 
+    /// The file's ledger (empty when missing or unreadable); call under the lock.
+    private func load() -> QuotaLedger {
+        (try? JSONDecoder().decode(QuotaLedger.self, from: Data(contentsOf: url))) ?? QuotaLedger()
+    }
+
     func update<T>(_ body: (inout QuotaLedger) -> T) -> T {
         lock.withLock {
-            var ledger = (try? JSONDecoder().decode(QuotaLedger.self, from: Data(contentsOf: url))) ?? QuotaLedger()
+            var ledger = load()
             ledger.prune(now: Date())
             let result = body(&ledger)
             if let data = try? JSONEncoder().encode(ledger) { try? data.write(to: url, options: .atomic) }
@@ -851,9 +878,7 @@ struct LedgerStore: Sendable {
     }
 
     func read() -> QuotaLedger {
-        lock.withLock {
-            (try? JSONDecoder().decode(QuotaLedger.self, from: Data(contentsOf: url))) ?? QuotaLedger()
-        }
+        lock.withLock { load() }
     }
 }
 
@@ -928,17 +953,7 @@ struct StoredReach: Codable, Sendable {
         departure = reach.departure
         refineSpacing = reach.refineSpacing
         coarseMinutes = reach.coarseMinutes
-        var nodes: [[Double]] = []
-        for y in 0 ..< field.grid.size {
-            for x in 0 ..< field.grid.size {
-                switch field[x, y] {
-                case let .minutes(m): nodes.append([Double(x), Double(y), m])
-                case .noRoute: nodes.append([Double(x), Double(y), -1])
-                default: break
-                }
-            }
-        }
-        self.nodes = nodes
+        nodes = field.answeredNodes.map { [Double($0.x), Double($0.y), $0.minutes ?? -1] }
         self.stationMinutes = stationMinutes.map { [$0.0.latitude, $0.0.longitude, $0.1] }
         self.overrides = overrides.map { [$0.0.latitude, $0.0.longitude, $0.1] }
     }
@@ -1012,7 +1027,6 @@ struct ReachDiskCache: Sendable {
 }
 
 #if os(macOS)
-import AppKit
 import MapKit
 
 /// Rail stations around a point, from MKLocalSearch ("駅", public
@@ -1041,7 +1055,7 @@ actor StationIndex {
     func stations(around origin: GeoPoint, fromKm: Double, toKm: Double) async -> ([Station], StationReport) {
         let start = Date()
         var report = StationReport()
-        let latPad = toKm / 111.32, lonPad = toKm / (111.32 * cos(origin.latitude * .pi / 180))
+        let (latPad, lonPad) = TransitGrid.degrees(km: toKm, atLatitude: origin.latitude)
         let la0 = Int(((origin.latitude - latPad) / Self.tileLat).rounded(.down))
         let la1 = Int(((origin.latitude + latPad) / Self.tileLat).rounded(.down))
         let lo0 = Int(((origin.longitude - lonPad) / Self.tileLon).rounded(.down))
@@ -1415,7 +1429,8 @@ actor TransitReachService {
         // ledger) x destinations per request.
         let tapRequests = pool.count * QuotaLedger.perWindow
         var spent = coarse.appleRequests
-        let budget2 = max(0, min(quotaLeft(), (tapRequests - spent) * batchSize))
+        func budget() -> Int { max(0, min(quotaLeft(), (tapRequests - spent) * batchSize)) }
+        let budget2 = budget()
         let stationTake = min(stations.count, budget2)
         let take2 = min(passes[0].count, budget2 - stationTake)
         let round2Points = stations.prefix(stationTake).map(\.point)
@@ -1444,7 +1459,7 @@ actor TransitReachService {
         // quota for).
         let around = hits.flatMap { raster.neighbours(of: $0.station.point) }
         let fill = Array(passes[0].dropFirst(take2)) + passes.dropFirst().flatMap { $0 }
-        let budget3 = max(0, min(quotaLeft(), (tapRequests - spent) * batchSize))
+        let budget3 = budget()
         let aroundTake = min(around.count, budget3)
         let fillTake = min(fill.count, budget3 - aroundTake)
         let round3Points = Array(around.prefix(aroundTake))
@@ -1459,7 +1474,8 @@ actor TransitReachService {
         round3Results = []
         let refineSpacing = field.spacing(of: ringCells)
         try Task.checkCancellation()
-        raster = ReachRaster(inner: field, outer: outer, overrides: Array(measured.dropFirst(stationMinutes.count)), stations: stationMinutes)
+        let overrides = Array(measured.dropFirst(stationMinutes.count))
+        raster = ReachRaster(inner: field, outer: outer, overrides: overrides, stations: stationMinutes)
 
         let rings = Self.withStationDiscs(raster.rings(), hits: hits)
         let totalMs = Int(Date().timeIntervalSince(start) * 1000)
@@ -1488,7 +1504,7 @@ actor TransitReachService {
             cache[cacheKey] = (now, reach)
             diskCache.save(StoredReach(
                 key: cacheKey, savedAt: now, origin: origin, reach: reach, field: field,
-                stationMinutes: stationMinutes, overrides: Array(measured.dropFirst(stationMinutes.count))
+                stationMinutes: stationMinutes, overrides: overrides
             ))
         }
         return reach
@@ -1512,7 +1528,7 @@ actor TransitReachService {
                 }
                 guard !covered else { continue }
                 let radiusKm = (Double(level) - hit.minutes) * ReachRaster.walkMetresPerMinute / 1000
-                let dLat = radiusKm / 111.32, dLon = radiusKm / (111.32 * cos(p.latitude * .pi / 180))
+                let (dLat, dLon) = TransitGrid.degrees(km: radiusKm, atLatitude: p.latitude)
                 let disc = (0 ..< 24).map { k -> GeoPoint in
                     let a = Double(k) / 24 * 2 * .pi
                     return GeoPoint(latitude: p.latitude + dLat * sin(a), longitude: p.longitude + dLon * cos(a))

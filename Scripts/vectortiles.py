@@ -66,7 +66,7 @@ def _value(b: bytes):
         if f in (4, 5):
             return v
         if f == 6:
-            return (v >> 1) ^ -(v & 1)
+            return _zigzag(v)
         if f == 7:
             return bool(v)
     return None

@@ -314,10 +314,7 @@ struct ContentView: View {
                 }
             }
         } label: {
-            Image(systemName: mode.symbol)
-                .font(.title3)
-                .frame(width: 44, height: 44)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            controlIcon(mode.symbol)
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
@@ -328,10 +325,7 @@ struct ContentView: View {
         Button {
             showLayers.toggle()
         } label: {
-            Image(systemName: "square.3.layers.3d")
-                .font(.title3)
-                .frame(width: 44, height: 44)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            controlIcon("square.3.layers.3d")
         }
         .buttonStyle(.plain)
         .accessibilityLabel("图层")
@@ -346,6 +340,14 @@ struct ContentView: View {
             .presentationCompactAdaptation(.sheet)
             #endif
         }
+    }
+
+    /// A map control's icon: a 44 pt material square, as in Apple Maps.
+    private func controlIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.title3)
+            .frame(width: 44, height: 44)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
     }
 
     /// Moves the map to a layer just switched on when none of it is in view.
@@ -593,14 +595,8 @@ struct ContentView: View {
             if let path = option("-dump"), let field = lastTransitReach?.field {
                 // Every answered main-grid node: "x y minutes" (45 = no route).
                 var text = "ratio \(TransitGrid.ratio) size \(field.grid.size) centre \(field.grid.centre)\n"
-                for y in 0 ..< field.grid.size {
-                    for x in 0 ..< field.grid.size {
-                        switch field[x, y] {
-                        case let .minutes(m): text += "\(x) \(y) \(m)\n"
-                        case .noRoute: text += "\(x) \(y) 45\n"
-                        default: break
-                        }
-                    }
+                for n in field.answeredNodes {
+                    if let m = n.minutes { text += "\(n.x) \(n.y) \(m)\n" } else { text += "\(n.x) \(n.y) 45\n" }
                 }
                 try? text.write(toFile: path, atomically: true, encoding: .utf8)
             }
@@ -651,15 +647,18 @@ struct ContentView: View {
             for hit in reach.stationHits.sorted(by: { $0.minutes < $1.minutes }) {
                 lines.append("  hit \(hit.name) \(hit.minutes) min")
             }
-            let sampled = reach.coarse.points + reach.refine.points + reach.round3.points
-            let ok = reach.coarse.ok + reach.refine.ok + reach.round3.ok
-            let throttled = reach.coarse.throttled + reach.refine.throttled + reach.round3.throttled
+            func total(_ count: KeyPath<RoundStats, Int>) -> Int {
+                reach.coarse[keyPath: count] + reach.refine[keyPath: count] + reach.round3[keyPath: count]
+            }
+            let sampled = total(\.points)
+            let ok = total(\.ok)
+            let throttled = total(\.throttled)
             let m = reach.coarseMinutes.sorted()
             if !m.isEmpty {
                 lines.append("round1 minutes min \(m[0]) median \(m[m.count / 2]) max \(m[m.count - 1]); <=20: \(m.filter { $0 <= 20 }.count), <=35: \(m.filter { $0 <= 35 }.count) of \(m.count) answered")
             }
             lines.append("first draw after round 1 at \(reach.firstDrawMs) ms; second draw at \(reach.secondDrawMs) ms; final at \(reach.totalMs) ms")
-            lines.append("total sampled \(sampled) ok \(ok) throttled \(throttled) in \(reach.totalMs) ms (one tap may use \(capacity)); Apple requests \(reach.coarse.appleRequests + reach.refine.appleRequests + reach.round3.appleRequests), points answered in batches \(reach.coarse.batched + reach.refine.batched + reach.round3.batched); destinations per request now \(batch)")
+            lines.append("total sampled \(sampled) ok \(ok) throttled \(throttled) in \(reach.totalMs) ms (one tap may use \(capacity)); Apple requests \(total(\.appleRequests)), points answered in batches \(total(\.batched)); destinations per request now \(batch)")
             let checks: [(String, Double, Double)] = [
                 ("Kyoto (dispatch point)", 34.9858, 135.7588), ("Takatsuki (dispatch point)", 34.8433, 135.6170),
                 ("Sannomiya (dispatch point)", 34.6901, 135.1955),
