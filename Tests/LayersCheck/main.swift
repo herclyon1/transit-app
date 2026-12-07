@@ -66,7 +66,11 @@ struct LayersCheck {
         check(lined.lines[0].dash.isEmpty && lined.shapes[0].dash == [5, 4], "dash only where the part asks for it")
         check(lined.points.map(\.kind) == [.seat, .area, .home], "point kinds read; absent = home marker")
         check(lined.mutedBase && !layer.mutedBase, "muted base map only when the layer asks")
-        print("lines, dashes, places: ok")
+        let lined2 = LayerGeometry.layer(
+            try JSONDecoder().decode(LayerFile.self, from: Data(linesJSON.replacingOccurrences(of: #""strokeOpacity":1"#, with: #""strokeOpacity":0.5"#).utf8))
+        )
+        check(lined.shapes[0].id != lined2.shapes[0].id, "style change produces new shape id without rebuilding entire Map")
+        print("lines, dashes, places, style identity: ok")
 
         // 3. Real exported layers, if given: every polygon becomes one MKPolygon with its holes.
         if CommandLine.arguments.count > 1 {

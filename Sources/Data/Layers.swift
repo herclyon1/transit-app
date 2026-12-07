@@ -162,7 +162,14 @@ enum LayerGeometry {
         )
     }
 
-    static func layer(_ file: LayerFile) -> MapLayer {
+    private static func styleTag(_ part: LayerFile.Part, updated: String, sha256: String?) -> String {
+        let dashStr = (part.dash ?? []).map { String(format: "%.3f", $0) }.joined(separator: ",")
+        let raw = "\(sha256 ?? "")|\(updated)|\(part.fill)|\(part.fillOpacity)|\(part.stroke)|\(part.strokeOpacity)|\(part.lineWidth)|\(dashStr)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func layer(_ file: LayerFile, sha256: String? = nil) -> MapLayer {
         var shapes: [LayerShape] = []
         var lines: [LayerLine] = []
         func coordinates(_ list: [[Double]]) -> [CLLocationCoordinate2D] {
@@ -171,12 +178,13 @@ enum LayerGeometry {
         for (p, part) in file.parts.enumerated() {
             let fill = color(part.fill), stroke = color(part.stroke)
             let dash = (part.dash ?? []).map { CGFloat($0) }
+            let tag = styleTag(part, updated: file.updated, sha256: sha256)
             for (i, polygon) in part.polygons.enumerated() {
                 let rings = polygon.map(coordinates)
                 guard let outline = rings.first, outline.count >= 3 else { continue }
                 let holes = rings.dropFirst().filter { $0.count >= 3 }.map { MKPolygon(coordinates: $0, count: $0.count) }
                 shapes.append(LayerShape(
-                    id: "\(file.id)/\(p)/\(i)",
+                    id: "\(file.id)@\(tag)/\(p)/\(i)",
                     polygon: MKPolygon(coordinates: outline, count: outline.count, interiorPolygons: holes),
                     fill: fill, fillOpacity: part.fillOpacity,
                     stroke: stroke, strokeOpacity: part.lineWidth > 0 ? part.strokeOpacity : 0,
@@ -187,7 +195,7 @@ enum LayerGeometry {
                 let coords = coordinates(line)
                 guard coords.count >= 2, part.lineWidth > 0 else { continue }
                 lines.append(LayerLine(
-                    id: "\(file.id)/\(p)/line\(i)",
+                    id: "\(file.id)@\(tag)/\(p)/line\(i)",
                     polyline: MKPolyline(coordinates: coords, count: coords.count),
                     stroke: stroke, strokeOpacity: part.strokeOpacity, lineWidth: part.lineWidth, dash: dash
                 ))
@@ -254,12 +262,6 @@ final class LayerStore {
     private(set) var status: String?
     private(set) var isRefreshing = false
     private var lastRefresh: Date?
-    /// Goes up whenever layers already on the map are replaced by a newer copy.
-    /// The map keeps drawing a polygon in the style it first had when the same
-    /// shape comes back with new colours (10-18: an updated cn-tw stayed at the old
-    /// opacity, even after taking every overlay off for 100 ms), so ContentView
-    /// builds a fresh map view when this changes.
-    private(set) var revision = 0
 
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "layers")
     private static let enabledKey = "layersEnabled"
@@ -373,9 +375,8 @@ final class LayerStore {
 
     private func loadCache() async {
         let built = await Task.detached(priority: .userInitiated) { () -> [MapLayer] in
-            LayerStore.cached(in: LayerStore.directory).map(LayerGeometry.layer)
+            LayerStore.cachedEntries(in: LayerStore.directory).map { LayerGeometry.layer($0.file, sha256: $0.sha256) }
         }.value
-        if !layers.isEmpty { revision += 1 }
         layers = built
     }
 
@@ -385,13 +386,19 @@ final class LayerStore {
             .flatMap { try? JSONDecoder().decode(LayerIndex.self, from: $0) }
     }
 
-    /// The layer files the cached index lists, decoded (unreadable ones skipped).
-    nonisolated static func cached(in dir: URL) -> [LayerFile] {
+    /// The layer files with their index SHA-256 (unreadable ones skipped).
+    nonisolated static func cachedEntries(in dir: URL) -> [(file: LayerFile, sha256: String)] {
         guard let index = cachedIndex(in: dir) else { return [] }
         return index.layers.compactMap { entry in
-            guard let d = try? Data(contentsOf: dir.appendingPathComponent(entry.file)) else { return nil }
-            return try? JSONDecoder().decode(LayerFile.self, from: d)
+            guard let d = try? Data(contentsOf: dir.appendingPathComponent(entry.file)),
+                  let f = try? JSONDecoder().decode(LayerFile.self, from: d) else { return nil }
+            return (f, entry.sha256)
         }
+    }
+
+    /// The layer files the cached index lists, decoded (unreadable ones skipped).
+    nonisolated static func cached(in dir: URL) -> [LayerFile] {
+        cachedEntries(in: dir).map(\.file)
     }
 
     /// Downloads the index and every file whose SHA-256 is not already cached,

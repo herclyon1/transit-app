@@ -245,13 +245,9 @@ struct ContentView: View {
                 }
             }
         }
-        // A new id builds a fresh map view (see rebuildMapIfLaunchedHeadless, and
-        // LayerStore.revision: an updated layer is only drawn in its new style by a new map).
+        // A new id builds a fresh map view (see rebuildMapIfLaunchedHeadless).
+        // Layer style/content updates change LayerShape.id / LayerLine.id directly via SHA-256 tag.
         .id(mapGeneration)
-        .onChange(of: layerStore.revision) {
-            if let visibleRegion { position = .region(visibleRegion) }
-            mapGeneration += 1
-        }
         .ignoresSafeArea()
         .overlay(alignment: .topTrailing) {
             VStack(spacing: 10) {
