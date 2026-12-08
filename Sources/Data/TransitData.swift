@@ -1029,33 +1029,88 @@ struct ReachDiskCache: Sendable {
 #if os(macOS)
 import MapKit
 
-/// Rail stations around a point, from MKLocalSearch ("駅", public
-/// transport, region required), which answers up to 25 stations per region,
-/// most important first (the Kyoto tile starts with Kyoto Station; checked
-/// 06:0x 10-03). The area is cut into fixed ~20 km tiles so results can be
-/// cached on disk: stations do not move, and searches count against the
-/// app's own per-minute quota. Minor stations in dense tiles fall past the
-/// 25 cap; fast trains stop at the important ones.
+/// Rail stations around a point. Inside Japan, served directly from the bundled
+/// offline MLIT (国土数値情報 N02-24 + S12-23) station catalog sorted by
+/// passenger volume descending — zero MapKit quota, zero language-specific
+/// query or name blacklist. Outside Japan, falls back to cached ~20 km tiles
+/// queried via structured MKLocalPointsOfInterestRequest (.publicTransport).
 actor StationIndex {
     static let shared = StationIndex(
-        directory: TransitReachService.supportDirectory.appendingPathComponent("stations")
+        directory: TransitReachService.supportDirectory.appendingPathComponent("stations"),
+        catalogURL: Bundle.main.url(forResource: "jp-stations", withExtension: "json")
     )
     static let tileLat = 0.18
     static let tileLon = 0.22
-    /// Names that are a stop, taxi rank or exit near a station, not the station.
-    private static let notStations = ["Stop", "タクシー", "乗り場", "Exit", "出口", "バス"]
 
     let directory: URL
+    let catalogURL: URL?
+    private var loadedCatalog: [Station]?
 
-    init(directory: URL) {
+    init(directory: URL, catalogURL: URL? = nil) {
         self.directory = directory
+        self.catalogURL = catalogURL
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    static func loadCatalog(from url: URL) -> [Station] {
+        guard let data = try? Data(contentsOf: url),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [[Any]] else { return [] }
+        return raw.compactMap { row in
+            guard row.count >= 3,
+                  let name = row[0] as? String,
+                  let lat = (row[1] as? NSNumber)?.doubleValue,
+                  let lon = (row[2] as? NSNumber)?.doubleValue else { return nil }
+            return Station(name: name, latitude: lat, longitude: lon)
+        }
+    }
+
+    private func catalog() -> [Station] {
+        if let loadedCatalog { return loadedCatalog }
+        let items = catalogURL.map(Self.loadCatalog(from:)) ?? []
+        loadedCatalog = items
+        return items
+    }
+
+    static func distanceKm(_ p: GeoPoint, _ q: GeoPoint) -> Double {
+        let dy = (p.latitude - q.latitude) * 111.32
+        let dx = (p.longitude - q.longitude) * 111.32 * cos(p.latitude * .pi / 180)
+        return (dx * dx + dy * dy).squareRoot()
+    }
+
+    static func filterAndDedup(_ stations: [Station], around origin: GeoPoint, fromKm: Double, toKm: Double) -> [Station] {
+        let (latPad, lonPad) = TransitGrid.degrees(km: toKm, atLatitude: origin.latitude)
+        var kept: [Station] = []
+        for s in stations {
+            if abs(s.latitude - origin.latitude) > latPad || abs(s.longitude - origin.longitude) > lonPad { continue }
+            let d = distanceKm(origin, s.point)
+            guard d > fromKm, d <= toKm, !kept.contains(where: { distanceKm($0.point, s.point) < 0.3 }) else { continue }
+            kept.append(s)
+        }
+        return kept
     }
 
     func stations(around origin: GeoPoint, fromKm: Double, toKm: Double) async -> ([Station], StationReport) {
         let start = Date()
         var report = StationReport()
         let (latPad, lonPad) = TransitGrid.degrees(km: toKm, atLatitude: origin.latitude)
+
+        let offline = catalog()
+        if !offline.isEmpty {
+            let inRegion = offline.contains {
+                abs($0.latitude - origin.latitude) <= latPad
+                    && abs($0.longitude - origin.longitude) <= lonPad
+                    && Self.distanceKm(origin, $0.point) <= toKm
+            }
+            if inRegion {
+                let kept = Self.filterAndDedup(offline, around: origin, fromKm: fromKm, toKm: toKm)
+                report.tiles = 1
+                report.cached = 1
+                report.stations = kept.count
+                report.ms = Int(Date().timeIntervalSince(start) * 1000)
+                return (kept, report)
+            }
+        }
+
         let la0 = Int(((origin.latitude - latPad) / Self.tileLat).rounded(.down))
         let la1 = Int(((origin.latitude + latPad) / Self.tileLat).rounded(.down))
         let lo0 = Int(((origin.longitude - lonPad) / Self.tileLon).rounded(.down))
@@ -1088,40 +1143,31 @@ actor StationIndex {
             stations += list
         }
 
-        // Keep 15-45 km, drop duplicates within 300 m (Umeda / Osaka-Umeda).
-        func km(_ p: GeoPoint, _ q: GeoPoint) -> Double {
-            let dy = (p.latitude - q.latitude) * 111.32
-            let dx = (p.longitude - q.longitude) * 111.32 * cos(p.latitude * .pi / 180)
-            return (dx * dx + dy * dy).squareRoot()
-        }
-        var kept: [Station] = []
-        for s in stations {
-            let d = km(origin, s.point)
-            guard d > fromKm, d <= toKm, !kept.contains(where: { km($0.point, s.point) < 0.3 }) else { continue }
-            kept.append(s)
-        }
+        let kept = Self.filterAndDedup(stations, around: origin, fromKm: fromKm, toKm: toKm)
         report.stations = kept.count
         report.ms = Int(Date().timeIntervalSince(start) * 1000)
         return (kept, report)
     }
 
-    /// One tile's stations, or nil when the search failed (not cached then).
+    /// One tile's public-transport POIs outside the offline Japan catalog, or nil on error.
     @MainActor
     private static func search(tileLat a: Int, tileLon b: Int) async -> [Station]? {
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = "駅"
-        request.region = MKCoordinateRegion(
+        let region = MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: (Double(a) + 0.5) * tileLat, longitude: (Double(b) + 0.5) * tileLon),
             span: MKCoordinateSpan(latitudeDelta: tileLat, longitudeDelta: tileLon)
         )
-        request.resultTypes = .pointOfInterest
+        let request = MKLocalPointsOfInterestRequest(coordinateRegion: region)
         request.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
-        if #available(macOS 15.0, *) { request.regionPriority = .required }
         do {
             let response = try await MKLocalSearch(request: request).start()
             return response.mapItems.compactMap { item in
-                guard let name = item.name, !notStations.contains(where: { name.contains($0) }) else { return nil }
-                let c = item.placemark.coordinate
+                guard let name = item.name, !name.isEmpty else { return nil }
+                let c: CLLocationCoordinate2D
+                if #available(macOS 26.0, iOS 26.0, *) {
+                    c = item.location.coordinate
+                } else {
+                    c = item.placemark.coordinate
+                }
                 return Station(name: name, latitude: c.latitude, longitude: c.longitude)
             }
         } catch {

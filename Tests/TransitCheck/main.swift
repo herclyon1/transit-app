@@ -274,4 +274,28 @@ print("two processes x 300 records -> \(recorded) in the shared ledger")
 check(recorded == 600 && used == 50, "no lost updates across processes")
 try? FileManager.default.removeItem(at: dir)
 
+// 9. Offline MLIT Japan station catalog: fast, passenger-ranked, 300 m deduped, zero MapKit calls.
+let catalogURL = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    .appendingPathComponent("Data/jp-stations.json")
+let catalog = StationIndex.loadCatalog(from: catalogURL)
+check(catalog.count > 8000, "bundled Japan MLIT catalog has >8000 stations (got \(catalog.count))")
+let stDir = FileManager.default.temporaryDirectory.appendingPathComponent("chizu-stations-\(getpid())")
+let stIndex = StationIndex(directory: stDir, catalogURL: catalogURL)
+let stSema = DispatchSemaphore(value: 0)
+var stOut: ([Station], StationReport) = ([], StationReport())
+Task {
+    stOut = await stIndex.stations(around: umeda, fromKm: TransitGrid.radiusKm, toKm: OuterField.radiusKm)
+    stSema.signal()
+}
+stSema.wait()
+try? FileManager.default.removeItem(at: stDir)
+check(stOut.1.searched == 0 && stOut.1.cached == 1, "Japan station lookup uses offline catalog (0 MapKit searches)")
+check(stOut.0.first?.name == "京都", "Kyoto ranks #1 by MLIT passenger volume in 15-45 km around Umeda (got \(stOut.0.first?.name ?? "nil"))")
+let sanno = stOut.0.filter { StationIndex.distanceKm($0.point, GeoPoint(latitude: 34.6946, longitude: 135.1950)) < 0.3 }
+check(sanno.count == 1 && sanno[0].name == "三ノ宮", "300 m dedup keeps highest-pax 三ノ宮 only")
+let urumqi = GeoPoint(latitude: 43.8256, longitude: 87.6168)
+check(StationIndex.filterAndDedup(catalog, around: urumqi, fromKm: 0, toKm: 45).isEmpty, "outside Japan produces 0 offline hits")
+print("offline station catalog: \(catalog.count) JP stations, \(stOut.0.count) in 15-45 km around Umeda (#1 \(stOut.0[0].name)) in \(stOut.1.ms) ms")
+
 print("ALL TRANSIT CHECKS PASSED")

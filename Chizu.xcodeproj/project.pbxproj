@@ -13,6 +13,7 @@
 		C1A000000000000000000104 /* Isochrone.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000004 /* Isochrone.swift */; };
 		C1A000000000000000000105 /* Layers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000007 /* Layers.swift */; };
 		C1A000000000000000000106 /* LayerPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000008 /* LayerPanel.swift */; };
+		C1A000000000000000000107 /* jp-stations.json in Resources */ = {isa = PBXBuildFile; fileRef = C1A000000000000000000014 /* jp-stations.json */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -29,6 +30,7 @@
 		C1A000000000000000000009 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		C1A000000000000000000012 /* Chizu.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Chizu.xcconfig; sourceTree = "<group>"; };
 		C1A000000000000000000013 /* export-layers.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = "export-layers.py"; sourceTree = "<group>"; };
+		C1A000000000000000000014 /* jp-stations.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "Data/jp-stations.json"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -46,6 +48,7 @@
 			isa = PBXGroup;
 			children = (
 				C1A000000000000000000011 /* README.md */,
+				C1A000000000000000000014 /* jp-stations.json */,
 				C1A000000000000000000301 /* Sources */,
 				C1A000000000000000000306 /* Scripts */,
 				C1A000000000000000000307 /* Config */,
@@ -175,6 +178,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C1A000000000000000000107 /* jp-stations.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
