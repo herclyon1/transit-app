@@ -6,7 +6,7 @@
     Scripts/publish-layers.py                # uploads, then reads index.json back through the public URL
 
 Where: the same bucket and the same way the phone app's private data already
-travels (maa-automation relay/ark_relay/features/phone/cos_store.py): one
+travels (maa-automation relay/ark_relay/features/phone_parts/wire.py): one
 public-read object per file at a name nobody can guess, no keys in the app.
 Here that is relay/chizu-layers/<32 random hex>/{index.json,<layer>.json}.
 Under relay/ because the bucket's lifecycle rule (expire-30d-not-relay,
@@ -89,8 +89,8 @@ def main() -> None:
         return
 
     sys.path.insert(0, str(RELAY))
-    from ark_relay.features.evidence.evidence import Cos  # noqa: E402
-    from ark_relay.features.phone.cos_store import cos_put  # noqa: E402
+    from ark_relay.features.evidence import Cos  # noqa: E402
+    from ark_relay.features.phone_parts.wire import cos_put  # noqa: E402
     cos = Cos(e["COS_SECRET_ID"], e["COS_SECRET_KEY"], e["COS_BUCKET"], e["COS_REGION"], prefix=PREFIX)
     if new:
         LOCAL.write_text(f"// Written by Scripts/publish-layers.py; git ignores this file.\n"
