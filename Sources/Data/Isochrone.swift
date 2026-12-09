@@ -163,10 +163,81 @@ enum IsochroneParser {
     }
 }
 
+/// One cached walk/bike isochrone result on disk.
+struct StoredIsochrone: Codable, Sendable {
+    var key: String
+    var savedAt: Date
+    var rings: [IsochroneRing]
+}
+
+/// Persistent disk cache for walk/bike isochrones so reopening Chizu or hitting a busy/offline
+/// Valhalla server can reuse previously computed rings without losing them on restart.
+struct IsochroneDiskCache: Sendable {
+    static let lifetime: TimeInterval = 14 * 24 * 3600
+    static let rule = "valhalla-iso-v1"
+
+    let directory: URL
+
+    static func key(costing: String, minutes: [Int], point: GeoPoint) -> String {
+        let mins = minutes.map(String.init).joined(separator: ",")
+        return "\(rule)|\(costing)|\(mins)|\(String(format: "%.5f,%.5f", point.latitude, point.longitude))"
+    }
+
+    func url(for key: String) -> URL {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325 // FNV-1a
+        for byte in key.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        let place = key.split(separator: "|").last.map(String.init) ?? "x"
+        return directory.appendingPathComponent("\(place.replacingOccurrences(of: ",", with: "_"))-\(String(hash, radix: 16)).json")
+    }
+
+    /// Loads a cached entry. Corrupt/mismatched files are removed immediately. When `allowExpired`
+    /// is false, entries older than `lifetime` return nil without deleting the file yet so an
+    /// offline/busy network failure can still fall back to it via `allowExpired: true`.
+    func load(_ key: String, now: Date = Date(), allowExpired: Bool = false) -> StoredIsochrone? {
+        let file = url(for: key)
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        guard let stored = try? JSONDecoder().decode(StoredIsochrone.self, from: data),
+              stored.key == key, !stored.rings.isEmpty,
+              stored.savedAt <= now.addingTimeInterval(60) else {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
+        if !allowExpired, now.timeIntervalSince(stored.savedAt) >= Self.lifetime {
+            return nil
+        }
+        return stored
+    }
+
+    func save(_ stored: StoredIsochrone) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(stored) {
+            try? data.write(to: url(for: stored.key), options: .atomic)
+        }
+        pruneExpired(now: stored.savedAt)
+    }
+
+    func pruneExpired(now: Date = Date()) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        // Keep stale files up to 2x lifetime as offline fallback before reclaiming disk space.
+        let hardMax = Self.lifetime * 2
+        for file in files where file.pathExtension == "json" {
+            if let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               now.timeIntervalSince(mtime) >= hardMax {
+                try? fm.removeItem(at: file)
+            }
+        }
+    }
+}
+
 /// Fetches isochrones from the FOSSGIS Valhalla server
-/// (valhalla1.openstreetmap.de), caching by mode and rounded coordinate.
+/// (valhalla1.openstreetmap.de), caching in memory and on disk by mode and rounded coordinate.
 actor IsochroneService {
     static let shared = IsochroneService()
+
+    static let defaultCacheDirectory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Chizu/isochrone-cache", isDirectory: true)
 
     /// The public FOSSGIS server rejects more than 4 contours per request
     /// ("error_code 152: Exceeded max contours: 4"), so the bike's five
@@ -182,6 +253,7 @@ actor IsochroneService {
     }()
 
     private let session: URLSession
+    private let diskCache: IsochroneDiskCache?
     private var cache: [CacheKey: [IsochroneRing]] = [:]
     private var cacheOrder: [CacheKey] = []
     private var inFlight: [CacheKey: Task<[IsochroneRing], Error>] = [:]
@@ -191,8 +263,9 @@ actor IsochroneService {
         var point: GeoPoint
     }
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .shared, cacheDirectory: URL? = IsochroneService.defaultCacheDirectory) {
         self.session = session
+        self.diskCache = cacheDirectory.map { IsochroneDiskCache(directory: $0) }
     }
 
     /// Rounds to 5 decimals (about 1 m): the request and the cache key use
@@ -226,13 +299,27 @@ actor IsochroneService {
         }
     }
 
+    private static func isTransientFallbackError(_ error: Error) -> Bool {
+        guard let e = error as? IsochroneError else { return false }
+        switch e {
+        case .offline, .timedOut, .unreachable, .busy: return true
+        case .server, .badResponse: return false
+        }
+    }
+
     func rings(for mode: TravelMode, from origin: GeoPoint) async throws -> [IsochroneRing] {
         guard let costing = mode.costing else { return [] }
         let point = Self.rounded(origin)
         let key = CacheKey(costing: costing, point: point)
         if let cached = cache[key] {
-            Self.log.notice("cache hit \(costing, privacy: .public) at \(point.latitude, privacy: .public),\(point.longitude, privacy: .public)")
+            Self.log.notice("cache hit (memory) \(costing, privacy: .public) at \(point.latitude, privacy: .public),\(point.longitude, privacy: .public)")
             return cached
+        }
+        let diskKey = IsochroneDiskCache.key(costing: costing, minutes: mode.ringMinutes, point: point)
+        if let stored = diskCache?.load(diskKey) {
+            storeCached(stored.rings, for: key)
+            Self.log.notice("cache hit (disk) \(costing, privacy: .public) at \(point.latitude, privacy: .public),\(point.longitude, privacy: .public)")
+            return stored.rings
         }
         if let existing = inFlight[key] {
             return try await existing.value
@@ -267,9 +354,15 @@ actor IsochroneService {
             inFlight.removeValue(forKey: key)
             try Task.checkCancellation()
             storeCached(rings, for: key)
+            diskCache?.save(StoredIsochrone(key: diskKey, savedAt: Date(), rings: rings))
             return rings
         } catch {
             inFlight.removeValue(forKey: key)
+            if Self.isTransientFallbackError(error), let stale = diskCache?.load(diskKey, allowExpired: true) {
+                Self.log.notice("using stale disk cache for \(costing, privacy: .public) after transient error: \(error.localizedDescription, privacy: .public)")
+                storeCached(stale.rings, for: key)
+                return stale.rings
+            }
             throw error
         }
     }

@@ -199,6 +199,34 @@ def main() -> int:
           f"--force must upload every file: {p_force}, {s_force}")
     print("[7/7] publish-layers incremental SHA-256 diff_plan checked")
 
+    # 8. 5-02 geometry quality gate: every real exported layer passes, and bad geometry is rejected
+    real_idx = json.loads((LAYERS_DIR / "index.json").read_text(encoding="utf-8"))
+    for entry in real_idx["layers"]:
+        layer_obj = json.loads((LAYERS_DIR / entry["file"]).read_text(encoding="utf-8"))
+        errs = el.validate_layer_geometry(layer_obj)
+        check(not errs, f"real layer {entry['id']} failed geometry gate: {errs[:5]}")
+    base_good = {
+        "id": "osaka-test",
+        "region": {"lat": 34.7, "lon": 135.5, "latDelta": 0.2, "lonDelta": 0.2},
+        "points": [{"name": "家", "lat": 34.7, "lon": 135.5, "color": "#FFD60A"}],
+        "parts": [{
+            "name": "a", "fill": "#1E9E4A", "fillOpacity": 0.2, "stroke": "#1E9E4A", "strokeOpacity": 1.0, "lineWidth": 2,
+            "polygons": [[[[135.4, 34.6], [135.6, 34.6], [135.6, 34.8], [135.4, 34.8]],
+                          [[135.45, 34.65], [135.55, 34.65], [135.55, 34.75], [135.45, 34.75]]]],
+        }],
+    }
+    check(not el.validate_layer_geometry(base_good), f"valid synthetic layer failed gate: {el.validate_layer_geometry(base_good)}")
+    bad_degen = json.loads(json.dumps(base_good))
+    bad_degen["parts"][0]["polygons"] = [[[[135.5, 34.7], [135.5, 34.7], [135.5, 34.7]]]]
+    check(el.validate_layer_geometry(bad_degen), "zero-area degenerate polygon must fail gate")
+    bad_hole = json.loads(json.dumps(base_good))
+    bad_hole["parts"][0]["polygons"][0][1] = [[135.7, 34.9], [135.8, 34.9], [135.8, 35.0], [135.7, 35.0]]
+    check(el.validate_layer_geometry(bad_hole), "detached hole outside exterior must fail gate")
+    bad_island = json.loads(json.dumps(base_good))
+    bad_island["parts"][0]["polygons"].append([[[120.0, 20.0], [120.1, 20.0], [120.1, 20.1]]])
+    check(el.validate_layer_geometry(bad_island), "rogue outlier island far from city must fail gate")
+    print(f"[8/8] 5-02 geometry quality gate passed ({len(real_idx['layers'])} real layers + 3 negative traps)")
+
     print("ALL EXPORT-LAYERS CHECKS PASSED")
     return 0
 

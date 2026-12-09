@@ -932,6 +932,160 @@ BUILDERS = {
 }
 
 
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _ring_area(ring: list) -> float:
+    n = len(ring)
+    if n < 3:
+        return 0.0
+    s = 0.0
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        s += x1 * y2 - x2 * y1
+    return abs(s) / 2.0
+
+
+def _ring_bbox(ring: list) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _point_in_ring(lon: float, lat: float, ring: list) -> bool:
+    inside_flag = False
+    n = len(ring)
+    j = n - 1
+    for i in range(n):
+        xi, yi = ring[i]
+        xj, yj = ring[j]
+        if (yi > lat) != (yj > lat) and lon < (xj - xi) * (lat - yi) / (yj - yi) + xi:
+            inside_flag = not inside_flag
+        j = i
+    return inside_flag
+
+
+def validate_layer_geometry(layer: dict) -> list[str]:
+    """5-02 geometry quality gate: catches degenerate polygons/rings, detached/invalid holes,
+    non-finite or out-of-range coordinates, invalid style colors, and rogue outlier islands."""
+    errors: list[str] = []
+    lid = str(layer.get("id") or "<missing-id>")
+    parts = layer.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return [f"{lid}: parts is empty"]
+
+    reg = layer.get("region") or {}
+    rlat, rlon = reg.get("lat"), reg.get("lon")
+    rld, rlod = reg.get("latDelta"), reg.get("lonDelta")
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (rlat, rlon, rld, rlod)):
+        errors.append(f"{lid}: invalid non-finite region {reg!r}")
+        rlat = rlon = None
+    elif not (-90 <= rlat <= 90 and -180 <= rlon <= 180 and rld > 0 and rlod > 0):
+        errors.append(f"{lid}: out-of-range region {reg!r}")
+
+    # Single-city reach/zone/rail layers must stay within sane bounds around their city center (catches teleported islands).
+    city_layer = any(lid.startswith(p) for p in ("osaka-", "oue-", "urumqi-"))
+    max_lat_span = max(2.5, (rld or 0) * 3.0) if city_layer else 90.0
+    max_lon_span = max(2.5, (rlod or 0) * 3.0) if city_layer else 180.0
+
+    def check_coord(lon, lat, ctx: str) -> bool:
+        if not (isinstance(lon, (int, float)) and isinstance(lat, (int, float))
+                and math.isfinite(lon) and math.isfinite(lat)):
+            errors.append(f"{ctx}: non-finite coord ({lon!r}, {lat!r})")
+            return False
+        if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+            errors.append(f"{ctx}: out-of-range coord ({lon}, {lat})")
+            return False
+        if city_layer and rlat is not None and (abs(lat - rlat) > max_lat_span or abs(lon - rlon) > max_lon_span):
+            errors.append(f"{ctx}: outlier island/coord ({lon:.4f}, {lat:.4f}) too far from region center ({rlon:.4f}, {rlat:.4f})")
+            return False
+        return True
+
+    total_geom = 0
+    for pi, p in enumerate(parts):
+        pname = p.get("name", f"part#{pi}")
+        for ck in ("fill", "stroke"):
+            if not _HEX_COLOR_RE.fullmatch(str(p.get(ck) or "")):
+                errors.append(f"{lid}/{pname}: bad {ck} color {p.get(ck)!r}")
+        for ok in ("fillOpacity", "strokeOpacity"):
+            v = p.get(ok)
+            if not isinstance(v, (int, float)) or not math.isfinite(v) or not (0.0 <= v <= 1.0):
+                errors.append(f"{lid}/{pname}: invalid {ok}={v!r}")
+        lw = p.get("lineWidth")
+        if not isinstance(lw, (int, float)) or not math.isfinite(lw) or lw < 0:
+            errors.append(f"{lid}/{pname}: invalid lineWidth={lw!r}")
+
+        for poly_i, poly in enumerate(p.get("polygons") or []):
+            total_geom += 1
+            if not isinstance(poly, list) or not poly:
+                errors.append(f"{lid}/{pname}[{poly_i}]: empty polygon")
+                continue
+            ext = poly[0]
+            if not isinstance(ext, list) or len(ext) < 3:
+                errors.append(f"{lid}/{pname}[{poly_i}]: exterior ring has <3 points")
+                continue
+            coords_ok = True
+            for pt in ext:
+                if not isinstance(pt, (list, tuple)) or len(pt) != 2 or not check_coord(pt[0], pt[1], f"{lid}/{pname}[{poly_i}]"):
+                    coords_ok = False
+                    break
+            if not coords_ok:
+                continue
+            ext_area = _ring_area(ext)
+            if ext_area <= 1e-12:
+                errors.append(f"{lid}/{pname}[{poly_i}]: degenerate zero-area exterior")
+                continue
+            ew, es, ee, en = _ring_bbox(ext)
+            for hi, hole in enumerate(poly[1:], 1):
+                if not isinstance(hole, list) or len(hole) < 3:
+                    errors.append(f"{lid}/{pname}[{poly_i}] hole#{hi}: <3 points")
+                    continue
+                h_ok = True
+                for pt in hole:
+                    if not isinstance(pt, (list, tuple)) or len(pt) != 2 or not check_coord(pt[0], pt[1], f"{lid}/{pname}[{poly_i}] hole#{hi}"):
+                        h_ok = False
+                        break
+                if not h_ok:
+                    continue
+                h_area = _ring_area(hole)
+                if h_area <= 1e-12:
+                    errors.append(f"{lid}/{pname}[{poly_i}] hole#{hi}: degenerate zero-area hole")
+                    continue
+                if h_area >= ext_area * 1.0001:
+                    errors.append(f"{lid}/{pname}[{poly_i}] hole#{hi}: hole area ({h_area:.3g}) >= exterior ({ext_area:.3g})")
+                    continue
+                hw, hs, he, hn = _ring_bbox(hole)
+                eps = 1e-5
+                if hw < ew - eps or hs < es - eps or he > ee + eps or hn > en + eps:
+                    errors.append(f"{lid}/{pname}[{poly_i}] hole#{hi}: hole bbox outside exterior (detached hole)")
+                    continue
+                # Sample centroid/vertex inside exterior (tolerate boundary-touching vertex by testing centroid too)
+                cx = sum(pt[0] for pt in hole) / len(hole)
+                cy = sum(pt[1] for pt in hole) / len(hole)
+                if not (_point_in_ring(cx, cy, ext) or any(_point_in_ring(pt[0], pt[1], ext) for pt in hole[:4])):
+                    errors.append(f"{lid}/{pname}[{poly_i}] hole#{hi}: hole detached outside exterior ring")
+
+        for li, line in enumerate(p.get("lines") or []):
+            total_geom += 1
+            if not isinstance(line, list) or len(line) < 2:
+                errors.append(f"{lid}/{pname} line#{li}: <2 points")
+                continue
+            for pt in line:
+                if not isinstance(pt, (list, tuple)) or len(pt) != 2 or not check_coord(pt[0], pt[1], f"{lid}/{pname} line#{li}"):
+                    break
+
+    if total_geom == 0:
+        errors.append(f"{lid}: layer has 0 polygons and 0 lines")
+
+    for pi, pt in enumerate(layer.get("points") or []):
+        if not str(pt.get("name") or "").strip():
+            errors.append(f"{lid}: point#{pi} has empty name")
+        check_coord(pt.get("lon"), pt.get("lat"), f"{lid} point#{pi}")
+
+    return errors
+
+
 def _atomic_write(path: str, data: bytes) -> None:
     tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.tmp.{os.getpid()}")
     try:
@@ -983,6 +1137,9 @@ def main() -> None:
                 print(f"{lid:22s} kept as it was ({kept[lid]['bytes'] / 1e3:.1f} kB)")
             continue
         L = build()
+        geom_errors = validate_layer_geometry(L)
+        if geom_errors:
+            raise SystemExit("geometry gate failed:\n  " + "\n  ".join(geom_errors[:20]))
         data = json.dumps(L, ensure_ascii=False, separators=(",", ":")).encode()
         name = f"{L['id']}.json"
         staged.append((os.path.join(a.out, name), data))

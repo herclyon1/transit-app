@@ -32,6 +32,39 @@ check(IsochroneService.chunked([5, 10, 15]) == [[5, 10, 15]], "walk is one reque
 check(IsochroneService.chunked([5, 10, 15, 20, 25]) == [[5, 10, 15], [20, 25]], "bike is two even requests")
 check(IsochroneService.chunked(TravelMode.transit.ringMinutes).isEmpty, "transit sends nothing")
 
+// 4b. Persistent disk cache: round-trip across service restarts, corrupt-file self-heal, stale offline fallback.
+do {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("chizu-iso-cache-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let disk = IsochroneDiskCache(directory: tmp)
+    let origin = GeoPoint(latitude: 34.69, longitude: 135.50)
+    let key = IsochroneDiskCache.key(costing: "pedestrian", minutes: TravelMode.walk.ringMinutes, point: origin)
+    let now = Date()
+    disk.save(StoredIsochrone(key: key, savedAt: now, rings: ped))
+    check(disk.load(key, now: now)?.rings.map(\.minutes) == [5, 10, 15], "disk cache round-trips walk rings")
+    check(disk.load(key, now: now.addingTimeInterval(IsochroneDiskCache.lifetime + 10)) == nil, "expired entry misses fresh load")
+    check(disk.load(key, now: now.addingTimeInterval(IsochroneDiskCache.lifetime + 10), allowExpired: true)?.rings.map(\.minutes) == [5, 10, 15],
+          "expired entry survives for offline/busy fallback")
+
+    // Service initialized cold against the same disk directory serves the cached rings with zero network.
+    let semCache = DispatchSemaphore(value: 0)
+    var fromDisk: [IsochroneRing] = []
+    Task {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 0.2
+        let svc = IsochroneService(session: URLSession(configuration: cfg), cacheDirectory: tmp)
+        fromDisk = (try? await svc.rings(for: .walk, from: origin)) ?? []
+        semCache.signal()
+    }
+    semCache.wait()
+    check(fromDisk.map(\.minutes) == [5, 10, 15], "cold IsochroneService serves persisted disk cache without network")
+
+    // Corrupt JSON on disk is removed cleanly on load.
+    try Data("{bad json".utf8).write(to: disk.url(for: key))
+    check(disk.load(key) == nil && !FileManager.default.fileExists(atPath: disk.url(for: key).path), "corrupt isochrone cache file removed")
+    print("disk cache: round-trip, expiry fallback, cold restart hit, corrupt self-heal ok")
+}
+
 guard CommandLine.arguments.contains("--live") else { print("ALL OFFLINE CHECKS PASSED"); exit(0) }
 
 // 5. Live: the service itself, both modes (bike = two requests merged).

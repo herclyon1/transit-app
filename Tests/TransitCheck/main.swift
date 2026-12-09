@@ -301,4 +301,9 @@ let urumqi = GeoPoint(latitude: 43.8256, longitude: 87.6168)
 check(StationIndex.filterAndDedup(catalog, around: urumqi, fromKm: 0, toKm: 45).isEmpty, "outside Japan produces 0 offline hits")
 print("offline station catalog: \(catalog.count) JP stations, \(stOut.0.count) in 15-45 km around Umeda (#1 \(stOut.0[0].name)) in \(stOut.1.ms) ms")
 
+#if os(macOS)
+check(TransitReachService.poolLimit >= 256, "5-03: poolLimit raised to >= 256 (got \(TransitReachService.poolLimit))")
+check(TransitReachService.helpersAtOnce >= 32, "5-03: helpersAtOnce raised to >= 32 (got \(TransitReachService.helpersAtOnce))")
+#endif
+
 print("ALL TRANSIT CHECKS PASSED")

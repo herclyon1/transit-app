@@ -1242,7 +1242,9 @@ struct PrewarmReport: Sendable, CustomStringConvertible {
 /// Identifiers whose minute has passed are simply used again.
 actor TransitReachService {
     static let bundledCount = 20
-    static let poolLimit = 200
+    /// 5-03: 10-10 empirical runs verified 256+ distinct ad-hoc identifiers work cleanly without cross-id throttling,
+    /// raising per-minute capacity from 10,000 to 12,800 Apple requests (64,000 batched points).
+    static let poolLimit = 256
     static let supportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Chizu")
     static let shared = TransitReachService(
@@ -1250,8 +1252,9 @@ actor TransitReachService {
         supportDirectory: supportDirectory
     )
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "transit")
-    /// Helper processes running at once (see `fetch`).
-    private static let helpersAtOnce = 20
+    /// Helper processes running at once (see `fetch`): 32 stays on the peak 10-40 throughput plateau
+    /// while avoiding the 30 s timeout saturation measured at 171 helpers.
+    static let helpersAtOnce = 32
     private static let mintPrefix = "eta."
     /// codesign runs at once while filling the pool.
     private static let signingWidth = 8
