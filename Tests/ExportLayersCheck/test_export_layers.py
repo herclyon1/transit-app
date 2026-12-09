@@ -17,6 +17,7 @@ and verifies:
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import pathlib
 import py_compile
@@ -73,7 +74,7 @@ def main() -> int:
     pub_first = PUBLISH_SCRIPT.read_text(encoding="utf-8").splitlines()[0]
     check(pub_first == f"#!{PY}", f"unexpected publish-layers.py shebang: {pub_first!r}")
     py_compile.compile(str(PUBLISH_SCRIPT), doraise=True)
-    print("[1/5] shebang and syntax OK (export-layers.py, publish-layers.py)")
+    print("[1/6] shebang and syntax OK (export-layers.py, publish-layers.py)")
 
     with tempfile.TemporaryDirectory(prefix="chizu-export-verify-") as tmp_str:
         tmp = pathlib.Path(tmp_str)
@@ -85,7 +86,7 @@ def main() -> int:
         check(r_missing.returncode != 0, "--only without index.json must fail")
         r_unknown = run([PY, str(EXPORT_SCRIPT), "--out", str(empty_dir), "--only", "no-such-layer"], expect_ok=False)
         check(r_unknown.returncode != 0, "unknown layer id must fail")
-        print("[2/5] --only missing-index and unknown-id guards OK")
+        print("[2/6] --only missing-index and unknown-id guards OK")
 
         # 3. Export all 5 reach layers against a copy of Layers/
         out_dir = tmp / "Layers"
@@ -106,7 +107,7 @@ def main() -> int:
             check(sha == entry["sha256"], f"{lid}: sha256 mismatch vs index.json")
             check(len(raw) == entry["bytes"], f"{lid}: byte count mismatch vs index.json")
             check(sha == old_by_id[lid]["sha256"], f"{lid}: exported bytes differ from baseline Layers/{entry['file']}")
-        print(f"[3/5] exported {len(REACH_IDS)} reach layers + preserved {len(new_by_id) - len(REACH_IDS)} others; 10/10 SHA-256 verified")
+        print(f"[3/6] exported {len(REACH_IDS)} reach layers + preserved {len(new_by_id) - len(REACH_IDS)} others; {len(new_by_id)}/{len(new_by_id)} SHA-256 verified")
 
         # 4. Deep geometry & metadata verification for all 3 OUE layers
         for lid, (src_name, expected_title) in OUE_SPECS.items():
@@ -139,12 +140,34 @@ def main() -> int:
                         for lon, lat in ring:
                             check(134.5 <= lon <= 136.5 and 34.0 <= lat <= 35.5,
                                   f"{lid}/{pname}: coord out of Osaka bounds ({lon}, {lat})")
-        print("[4/5] OUE layers (oue-reach-0845, oue-reach, oue-reach-classes) geometry & metadata verified")
+        print("[4/6] OUE layers (oue-reach-0845, oue-reach, oue-reach-classes) geometry & metadata verified")
 
         # 5. Swift LayersCheck against freshly exported directory
         lc = run([str(LAYERS_CHECK), str(out_dir)])
         check("all layer checks passed" in lc.stdout, "LayersCheck did not report pass")
-        print("[5/5] Swift LayersCheck passed on freshly exported Layers dir")
+        print("[5/6] Swift LayersCheck passed on freshly exported Layers dir")
+
+    # 6. Rail around 大経大 (oue_rail): the line cutting and the GSI-minus-N02 split, offline; then the exported
+    #    layer keeps lines that have no station nearby (the owner, 12-07: 「只要是那个线路都标出来，不管有没有车站」).
+    spec = importlib.util.spec_from_file_location("export_layers", EXPORT_SCRIPT)
+    el = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(el)
+    check(el.clip([(-5, 5), (5, 5), (15, 5)], 0, 0, 10, 10) == [[(0.0, 5.0), (5.0, 5.0), (10.0, 5.0)]], "clip keeps the inside run")
+    check(el.clip([(-5, 5), (15, 5), (15, -5), (-5, -5), (-5, 8), (15, 8)], 0, 0, 10, 10) == [[(0.0, 5.0), (10.0, 5.0)], [(0.0, 8.0), (10.0, 8.0)]],
+          "clip splits a line that leaves and comes back")
+    passenger = [[(0, 0), (1000, 0)]]
+    spur = el.away_from([[(0, 5), (500, 5), (500, 400)]], passenger, 30, 100)
+    check(len(spur) == 1 and spur[0][0][1] > 30 and spur[0][-1] == (500, 400), "away_from keeps only the track off the passenger line")
+    rail = LAYERS_DIR / "oue-rail.json"
+    if rail.exists():
+        layer = json.loads(rail.read_text(encoding="utf-8"))
+        parts = {p["name"]: p for p in layer["parts"]}
+        names = {p["name"] for p in layer["points"] if p.get("kind") == "seat"}
+        check(len(parts["東海道新幹線"]["lines"]) > 0, "oue-rail lacks the Tokaido Shinkansen (no station near 大経大)")
+        check({"瑞光四丁目", "上新庄", "井高野", "だいどう豊里", "相川", "淡路", "JR淡路", "崇禅寺", "南方", "西中島南方", "新大阪"} <= names,
+              f"oue-rail lacks stations: {sorted({'瑞光四丁目', '上新庄', '井高野'} - names)}")
+        check(any(p.get("dash") for p in layer["parts"]), "oue-rail lacks the freight / depot tracks")
+    print("[6/6] oue_rail cutting checked" + (f"; {rail.name}: no-station lines, stations and freight tracks present" if rail.exists() else ""))
 
     print("ALL EXPORT-LAYERS CHECKS PASSED")
     return 0

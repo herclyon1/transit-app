@@ -992,8 +992,8 @@ struct StoredReach: Codable, Sendable {
 /// either makes old entries unreachable (and they expire on their own).
 struct ReachDiskCache: Sendable {
     static let lifetime: TimeInterval = 7 * 24 * 3600
-    /// Bump whenever the grid, refinement, levels or contouring change.
-    static let samplingRule = "grid-1.33km-r6-ringcells-444m+222m-levels-20-25-30-35-v1"
+    /// Bump whenever the grid, refinement, levels, contouring or the far stations change.
+    static let samplingRule = "grid-1.33km-r6-ringcells-444m+222m-levels-20-25-30-35-stations-n02-v2"
 
     let directory: URL
 

@@ -1,0 +1,39 @@
+{
+ "source": "Line colours: the ラインカラー in each line's ja.wikipedia infobox (JR West: press release 2014-08-06 www.westjr.co.jp/press/article/2014/08/page_5993.html; おおさか東線: JR West 2007-08-23; 北大阪急行: kita-kyu.co.jp renewal_stationsign.pdf says it uses 御堂筋線's red), checked 2026-12-09. Lines whose operator declares no line colour (the two Shinkansen, Osaka Monorail, Keihan, Hanshin) take their class colour from the transit web map's rail layers (~/Claude/transit/japan/index.html, tr-rail-*). Keys are the MLIT N02 operator / line name, as in transit.pmtiles.",
+ "class": {
+  "shinkansen": "#0B4F8A",
+  "jr": "#2E7D32",
+  "subway": "#C2410C",
+  "private": "#7B5EA7",
+  "sector3": "#00838F",
+  "mono": "#8D6E63",
+  "tram": "#8D6E63",
+  "other": "#8D6E63"
+ },
+ "lines": {
+  "西日本旅客鉄道/東海道線": {"label": "JR京都線（東海道線）", "color": "#0072BA", "note": "JR 西日本的干线；京都—大阪叫 JR京都線，大阪往西叫 JR神戸線"},
+  "西日本旅客鉄道/おおさか東線": {"label": "JRおおさか東線", "color": "#347293", "note": "JR 西日本，新大阪—久宝寺，大阪市东侧南北走向"},
+  "西日本旅客鉄道/大阪環状線": {"label": "JR大阪環状線", "color": "#E80000", "note": "JR 西日本，绕大阪市中心一圈的环线"},
+  "西日本旅客鉄道/JR東西線": {"label": "JR東西線", "color": "#FF1493", "note": "JR 西日本，京橋—尼崎，地下横穿市中心（是 JR 的线，不是地铁公司的）"},
+  "西日本旅客鉄道/片町線": {"label": "JR学研都市線（片町線）", "color": "#FF1493", "note": "JR 西日本，京橋—木津（京都府）"},
+  "西日本旅客鉄道/山陽新幹線": {"label": "山陽新幹線", "note": "JR 西日本的新干线（高铁），新大阪—博多"},
+  "東海旅客鉄道/東海道新幹線": {"label": "東海道新幹線", "note": "JR 东海的新干线（高铁），东京—新大阪；这一段附近没有车站，只从旁边穿过"},
+  "大阪モノレール/大阪モノレール線": {"label": "大阪单轨（大阪モノレール）", "note": "单轨电车，大阪机场—门真市，横穿大阪北郊"},
+  "大阪モノレール/国際文化公園都市モノレール線(彩都線)": {"label": "大阪单轨彩都線", "note": "同公司的单轨支线，万博記念公園—彩都西"},
+  "京阪電気鉄道/京阪本線": {"label": "京阪本線", "note": "私铁京阪公司，淀屋橋（大阪）—三条（京都）"},
+  "京阪電気鉄道/中之島線": {"label": "京阪中之島線", "note": "京阪支线，中之島—天満橋，在市中心地下"},
+  "阪急電鉄/京都線": {"label": "阪急京都線", "color": "#2A9B50", "note": "私铁阪急公司（大阪本地的私营铁路）的线，大阪梅田—京都河原町；上新庄、相川、淡路站在这条线上"},
+  "阪急電鉄/千里線": {"label": "阪急千里線", "color": "#2A9B50", "note": "阪急公司，天神橋筋六丁目—北千里，在淡路和京都線交汇"},
+  "阪急電鉄/宝塚線": {"label": "阪急宝塚線", "color": "#F26627", "note": "阪急公司，大阪梅田—宝塚"},
+  "阪急電鉄/神戸線": {"label": "阪急神戸線", "color": "#007AC4", "note": "阪急公司，大阪梅田—神戸三宮"},
+  "阪神電気鉄道/本線": {"label": "阪神本線", "note": "私铁阪神公司，大阪梅田—元町（神户），沿海边走"},
+  "北大阪急行電鉄/南北線": {"label": "北大阪急行（南北線）", "color": "#E5171F", "note": "江坂—箕面萱野，和地铁御堂筋線直通，等于御堂筋線往北延长的一段"},
+  "大阪市高速電気軌道/1号線(御堂筋線)": {"label": "地铁御堂筋線", "color": "#E5171F", "note": "Osaka Metro（大阪地铁），江坂—中百舌鳥，大阪南北主干线"},
+  "大阪市高速電気軌道/2号線(谷町線)": {"label": "地铁谷町線", "color": "#522886", "note": "Osaka Metro，大日—八尾南"},
+  "大阪市高速電気軌道/3号線(四つ橋線)": {"label": "地铁四つ橋線", "color": "#0078BA", "note": "Osaka Metro，西梅田—住之江公園"},
+  "大阪市高速電気軌道/5号線(千日前線)": {"label": "地铁千日前線", "color": "#E44D93", "note": "Osaka Metro，野田阪神—南巽"},
+  "大阪市高速電気軌道/6号線(堺筋線)": {"label": "地铁堺筋線", "color": "#814721", "note": "Osaka Metro，天神橋筋六丁目—天下茶屋，和阪急千里線、京都線直通"},
+  "大阪市高速電気軌道/7号線(長堀鶴見緑地線)": {"label": "地铁長堀鶴見緑地線", "color": "#A9CC51", "note": "Osaka Metro，大正—門真南"},
+  "大阪市高速電気軌道/8号線(今里筋線)": {"label": "地铁今里筋線", "color": "#EE7B1A", "note": "Osaka Metro，井高野—今里；瑞光四丁目、だいどう豊里、井高野站在这条线上"}
+ }
+}

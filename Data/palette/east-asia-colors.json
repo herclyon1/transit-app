@@ -1,6 +1,6 @@
 {
- "source": "~/Claude/transit/japan/index.html const EAC (and RUS), copied 2026-10-18",
- "rule": "Each country's own declared national colour (Wikipedia 'National colours'), not flag-pixel statistics, not random. Conflicts: the smaller country first changes lightness, then falls back to its own declared second colour. Every bordering or facing-across-the-sea pair needs CIE76 dE >= 15 (check_palette.py). Generator mkpal2.py, colour-word parser natcol.py.",
+ "source": "~/Claude/transit/japan/index.html const EAC (and RUS), copied 2026-10-18; checked 2026-12-09 against en.wikipedia 'National colours' revid 1383430794 (2026-11-02): PRK and MNG one lightness step lighter (CIEDE2000 against RUS), notes of JPN/KOR/PRK/KHM/MNG/PLW rewritten from the article text",
+ "rule": "Each country's own declared national colour (Wikipedia 'National colours', Primary colours column), not flag-pixel statistics, not random; PLW/FSM/MHL/MNP are not in the article and fall back to their flag colours. Conflicts: the smaller country yields, one lightness step first, then its own declared second colour, then that colour's other lightness steps (mkpal2.py). Every pair in check_palette.py ADJ (29 land borders, 13 seas up to 200 km, 8 farther facing pairs) needs CIE76 dE >= 15 and CIEDE2000 dE00 >= 10. Generator mkpal2.py, colour-word parser natcol.py.",
  "colors": {
   "CHN": {
    "hex": "#CF6E6E",
@@ -8,19 +8,19 @@
   },
   "JPN": {
    "hex": "#D69AA7",
-   "note": "日本：国家代表色 red"
+   "note": "日本：条目 Red and white → red（#BD0029 色相），让中国调浅一档明度，看着偏粉"
   },
   "KOR": {
    "hex": "#4573C9",
-   "note": "韓国：国家代表色 red"
+   "note": "韓国：条目 White, red, blue and black；red 前两档明度分别撞中国、日本，退到声明的第二个有彩色 blue"
   },
   "PRK": {
-   "hex": "#8EA2C7",
-   "note": "朝鮮：国家代表色 red"
+   "hex": "#A3C0E0",
+   "note": "朝鮮：条目 Red, white and blue；red 前两档明度分别撞中国、日本，退到声明的第二个有彩色 blue（#004ea3 色相）；12-09 与俄罗斯 CIEDE2000 只有 8.5，按规矩调浅一档"
   },
   "MNG": {
-   "hex": "#6EA5CF",
-   "note": "モンゴル：国家代表色 blue"
+   "hex": "#9ABCD6",
+   "note": "モンゴル：条目 Blue, red and yellow → blue（#0066B3 色相）；12-09 与俄罗斯 CIEDE2000 只有 9.8，按规矩调浅一档"
   },
   "TWN": {
    "hex": "#6B88BD",
@@ -36,7 +36,7 @@
   },
   "KHM": {
    "hex": "#9AAFD6",
-   "note": "カンボジア：国家代表色 red"
+   "note": "カンボジア：条目 Red and blue；red 第一档与泰国同色，退到声明的第二色 blue"
   },
   "THA": {
    "hex": "#CF6E7E",
@@ -96,7 +96,7 @@
   },
   "PLW": {
    "hex": "#D6D69A",
-   "note": "パラオ：条目に記載なし → 国旗主色"
+   "note": "パラオ：条目里没有 → 退回国旗色；国旗主色水蓝前两档撞密克罗尼西亚、菲律宾的蓝，用国旗第二色黄"
   },
   "FSM": {
    "hex": "#6EA8CF",

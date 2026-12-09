@@ -722,11 +722,186 @@ def cn_tw() -> dict:
     }
 
 
+# ---------------------------------------------------------------- rail around 大経大
+
+TRANSIT_TILES = os.path.expanduser("~/Claude/transit/tiles/transit.pmtiles")  # MLIT N02-24 lines / stations, S12 pax
+GSI_RAIL = "https://cyberjapandata.gsi.go.jp/xyz/optimal_bvmap-v1/{z}/{x}/{y}.pbf"  # 国土地理院 電子国土基本図 RailCL
+RAIL_LINES = os.path.join(REPO, "Data", "rail-lines.json")
+RAIL_Z = 14             # both archives' deepest zoom; one world unit is ~0.5 m here
+OUE_RAIL_KM = 6.0       # half the side of the square drawn around the gate
+OTHER_TRACK_M = 30      # GSI track farther than this from every N02 line is not a passenger line
+STATION = "#1B2433"     # the transit web map's station colour (tr-stationseg)
+OTHER_TRACK = "#6B6B6B"
+
+
+def clip(line: list, x0: float, y0: float, x1: float, y1: float) -> list:
+    """The pieces of a polyline inside a rectangle (Liang-Barsky, segment by segment)."""
+    out, cur = [], []
+    for (ax, ay), (bx, by) in zip(line, line[1:]):
+        t0, t1, dx, dy = 0.0, 1.0, bx - ax, by - ay
+        for p, q in ((-dx, ax - x0), (dx, x1 - ax), (-dy, ay - y0), (dy, y1 - ay)):
+            if p == 0:
+                t0, t1 = (t0, t1) if q >= 0 else (1.0, 0.0)
+            elif p < 0:
+                t0 = max(t0, q / p)
+            else:
+                t1 = min(t1, q / p)
+        if t0 > t1:
+            continue
+        if cur and t0 > 0:
+            out.append(cur)
+            cur = []
+        cur = cur or [(ax + t0 * dx, ay + t0 * dy)]
+        cur.append((ax + t1 * dx, ay + t1 * dy))
+        if t1 < 1:
+            out.append(cur)
+            cur = []
+    return [c for c in out + [cur] if len(c) >= 2]
+
+
+def tile_lines(fetch, layer: str, z: int, box: tuple) -> list:
+    """(properties, line) for every line of `layer` in the tiles over `box` (world units x0, y0, x1, y1 at
+    zoom z, y down), each tile's piece cut to that tile first (tile buffers overlap) and then to the box.
+    `fetch(z, x, y)` returns the tile's bytes or None."""
+    out = []
+    for x in range(int(box[0] / 4096), int(box[2] / 4096) + 1):
+        for y in range(int(box[1] / 4096), int(box[3] / 4096) + 1):
+            raw = fetch(z, x, y)
+            for _, ext, p, typ, rings in vectortiles.features(raw, {layer}) if raw else []:
+                if typ != 2:
+                    continue
+                k = 4096 / ext
+                cut = (max(box[0], x * 4096), max(box[1], y * 4096), min(box[2], (x + 1) * 4096), min(box[3], (y + 1) * 4096))
+                for r in rings:
+                    out += [(p, piece) for piece in clip([(x * 4096 + q[0] * k, y * 4096 + q[1] * k) for q in r], *cut)]
+    return out
+
+
+def gsi_tile(z: int, x: int, y: int) -> bytes | None:
+    import gzip
+    import urllib.request
+    req = urllib.request.Request(GSI_RAIL.format(z=z, x=x, y=y), headers={"User-Agent": "chizu-export-layers"})
+    try:
+        raw = urllib.request.urlopen(req, timeout=30).read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:  # no map data there (sea)
+            return None
+        raise
+    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+
+
+def away_from(lines: list, others: list, dist: float, min_len: float) -> list:
+    """The parts of `lines` (densified to dist / 3) farther than `dist` from every segment of `others`,
+    kept when at least `min_len` long. All in the same planar units."""
+    cell, grid = dist, {}
+    for o in others:
+        for a, b in zip(o, o[1:]):
+            for gx in range(int(min(a[0], b[0]) // cell) - 1, int(max(a[0], b[0]) // cell) + 2):
+                for gy in range(int(min(a[1], b[1]) // cell) - 1, int(max(a[1], b[1]) // cell) + 2):
+                    grid.setdefault((gx, gy), []).append((a, b))
+
+    def near(p):
+        for (ax, ay), (bx, by) in grid.get((int(p[0] // cell), int(p[1] // cell)), ()):
+            dx, dy = bx - ax, by - ay
+            t = max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / (dx * dx + dy * dy or 1)))
+            if math.hypot(p[0] - ax - t * dx, p[1] - ay - t * dy) <= dist:
+                return True
+        return False
+
+    out = []
+    for line in lines:
+        pts = [line[0]]
+        for a, b in zip(line, line[1:]):
+            n = max(1, math.ceil(math.dist(a, b) / (dist / 3)))
+            pts += [(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(1, n + 1)]
+        run = []
+        for p in pts + [None]:
+            if p is not None and not near(p):
+                run.append(p)
+                continue
+            if len(run) >= 2 and sum(math.dist(a, b) for a, b in zip(run, run[1:])) >= min_len:
+                out.append(run)
+            run = []
+    return out
+
+
+def oue_rail() -> dict:
+    """Every railway around 大経大, stations or not (the owner, 12-07: 「只要是那个线路都标出来，不管有没有车站」).
+
+    Passenger lines and stations: MLIT 国土数値情報 N02-24 as the transit web map tiled it (transit.pmtiles,
+    zoom 14), every line inside the square whether or not a station is near, e.g. the Tokaido Shinkansen
+    passing between 上新庄 and 瑞光四丁目. Stations: one point per station group (lab >= 1, the N02 駅グループ
+    representative plus platforms the web map labels apart). Freight lines, depots and sidings, which N02
+    does not have: 国土地理院 電子国土基本図 RailCL track farther than OTHER_TRACK_M from every N02 line.
+    Colours: Data/rail-lines.json (each line's official colour, else its class colour)."""
+    meta = json.load(open(RAIL_LINES, encoding="utf-8"))
+    dlat, dlon = OUE_RAIL_KM / 111.32, OUE_RAIL_KM / (111.32 * math.cos(math.radians(OUE_GATE[0])))
+    w, s, e, n = OUE_GATE[1] - dlon, OUE_GATE[0] - dlat, OUE_GATE[1] + dlon, OUE_GATE[0] + dlat
+    world = 4096 * 2 ** RAIL_Z
+    (x0, y0), (x1, y1) = mercator(w, n), mercator(e, s)
+    box = (x0 * world, y0 * world, x1 * world, y1 * world)
+    unit_m = 40075016.7 * math.cos(math.radians(OUE_GATE[0])) / world
+    gate = tuple(v * world for v in mercator(OUE_GATE[1], OUE_GATE[0]))
+
+    def lonlat(p):
+        return [round(p[0] / world * 360 - 180, 6),
+                round(math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * p[1] / world)))), 6)]
+
+    tiles = vectortiles.PMTiles(TRANSIT_TILES)
+    by_line: dict = {}
+    for p, piece in tile_lines(tiles.tile, "rail", RAIL_Z, box):
+        by_line.setdefault((p.get("op", ""), p.get("n", ""), p.get("cls", "other")), []).append(piece)
+    passenger = [piece for pieces in by_line.values() for piece in pieces]
+    other = away_from([piece for _, piece in tile_lines(gsi_tile, "RailCL", RAIL_Z, box)],
+                      passenger, OTHER_TRACK_M / unit_m, 100 / unit_m)
+
+    parts, legend, points = [], [], []
+    for (op, name, cls), pieces in sorted(by_line.items(), key=lambda kv: (kv[0][2] != "shinkansen", kv[0][2], kv[0][0], kv[0][1])):
+        info = meta["lines"].get(f"{op}/{name}", {})
+        colour, label = info.get("color", meta["class"].get(cls, meta["class"]["other"])), info.get("label", f"{op} {name}")
+        lines = [[lonlat(q) for q in douglas_peucker(piece, 2 / unit_m)] for piece in pieces]
+        parts.append(dict(part(label, [], colour, 0, colour, 4.5 if cls == "shinkansen" else 3.5), lines=lines))
+        legend.append({"color": colour, "text": f"{label}：{info['note']}" if "note" in info else label})
+        # The line's name once, about 800 m from the gate: near where the map is looked at, off the gate marker.
+        mid = min((q[len(q) // 2] for q in pieces), key=lambda m: abs(math.dist(m, gate) * unit_m - 800))
+        points.append({"name": label, **dict(zip(("lon", "lat"), lonlat(mid))), "color": colour, "kind": "area"})
+    if other:
+        lines = [[lonlat(q) for q in douglas_peucker(piece, 2 / unit_m)] for piece in other]
+        parts.insert(0, dict(part("其他轨道（货运线、车库、车站股道，不载客）", [], OTHER_TRACK, 0, OTHER_TRACK, 1.5), lines=lines, dash=[4, 3]))
+        legend.append({"color": OTHER_TRACK, "text": "虚线：货运线、车库、车站里的股道（不载客，国土地理院地图有、国土数値情報没有）"})
+    stations = 0
+    for x in range(int(box[0] / 4096), int(box[2] / 4096) + 1):
+        for y in range(int(box[1] / 4096), int(box[3] / 4096) + 1):
+            for _, ext, p, typ, rings in vectortiles.features(tiles.tile(RAIL_Z, x, y) or b"", {"station"}):
+                q = (x * 4096 + rings[0][0][0] * 4096 / ext, y * 4096 + rings[0][0][1] * 4096 / ext)
+                inside_tile = x * 4096 <= q[0] < (x + 1) * 4096 and y * 4096 <= q[1] < (y + 1) * 4096
+                if int(p.get("lab", 0)) >= 1 and inside_tile and box[0] <= q[0] <= box[2] and box[1] <= q[1] <= box[3]:
+                    lon, lat = lonlat(q)
+                    points.append({"name": p["n"], "lat": lat, "lon": lon, "color": STATION, "kind": "seat"})
+                    stations += 1
+    legend.append({"color": STATION, "text": f"车站（{stations} 个，点开地图放大看站名）"})
+    points.append(place("大経大正门", OUE_GATE))
+    return {
+        "id": "oue-rail", "group": "大阪", "title": "大経大周边：所有铁路线和车站", "datum": "wgs84",
+        "updated": mtime(TRANSIT_TILES),
+        "source": "载客线、车站：国土数値情報 鉄道（N02-24），取自 ~/Claude/transit/tiles/transit.pmtiles；"
+                  "货运线、车库：国土地理院 電子国土基本図；线路色：各线官方线路色（Data/rail-lines.json）"
+                  f" · 导出于 {datetime.now().strftime('%Y-%m-%d')}",
+        "legend": legend,
+        "notes": [f"大経大正门四周 {OUE_RAIL_KM:g} 公里见方内的铁路全画，不管附近有没有车站（新干线就是附近没站的）",
+                  "新干线、单轨、京阪、阪神没有官方线路色，按类别色画"],
+        "parts": parts,
+        "points": points,
+        "region": {"lat": OUE_GATE[0], "lon": OUE_GATE[1], "latDelta": round(2 * dlat, 6), "lonDelta": round(2 * dlon, 6)},
+    }
+
+
 BUILDERS = {
     "osaka-reach": reach_osaka,
     "oue-reach-classes": reach_oue_classes,
     "oue-reach": reach_oue_allday,
     "oue-reach-0845": reach_oue,
+    "oue-rail": oue_rail,
     "osaka-zones-place": lambda: zones("osaka", "place"),
     "osaka-zones-home": lambda: zones("osaka", "home"),
     "urumqi-reach": reach_urumqi,
