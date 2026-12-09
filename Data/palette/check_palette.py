@@ -5,11 +5,12 @@
    ΔE00 取 10：CIE76 15 的纯明度差在本配色明度区（L*≈50–85）合 ΔE00 11–15；ColorBrewer
    给地图相邻面用的定性色系 5 色以内最近一对 ΔE00 ≥12.2。10 比两者都宽，只拦明显过近的。
    de2000() 按 Sharma, Wu, Dalal (2005) 写，对过论文 34 组标准数据（误差 ≤5e-5）。"""
-import math, json, os
+import math, json, os, sys
 
 # 读 Chizu 自己的配色真源（CLAUDE.md 指定的 east-asia-colors.json，与本脚本同目录）
 _here=os.path.dirname(os.path.abspath(__file__))
-pal={k:v["hex"] for k,v in json.load(open(os.path.join(_here,"east-asia-colors.json"),encoding="utf-8"))["colors"].items()}
+with open(os.path.join(_here,"east-asia-colors.json"),encoding="utf-8") as _f:
+    pal={k:v["hex"] for k,v in json.load(_f)["colors"].items()}
 
 def lab(h):
     r,g,b=[int(h[i:i+2],16)/255 for i in (1,3,5)]
@@ -56,4 +57,6 @@ if __name__=="__main__":
     print("  CIE76  ΔE00")
     for d00,d76,a,b in rows:
         print("  %5.1f  %5.1f  %s %s ↔ %s %s%s"%(d76,d00,a,pal[a],b,pal[b],"  !! 分不开" if too_close(pal[a],pal[b]) else ""))
-    print("分不开的:", sum(too_close(pal[a],pal[b]) for _,_,a,b in rows))
+    bad = sum(too_close(pal[a],pal[b]) for _,_,a,b in rows)
+    print("分不开的:", bad)
+    sys.exit(1 if bad else 0)

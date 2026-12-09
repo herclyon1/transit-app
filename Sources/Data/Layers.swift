@@ -169,6 +169,12 @@ enum LayerGeometry {
         return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 
+    private static func pointTag(_ p: LayerFile.Point, updated: String, sha256: String?) -> String {
+        let raw = "\(sha256 ?? "")|\(updated)|\(p.name)|\(p.lat)|\(p.lon)|\(p.color)|\(p.kind ?? "")"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func layer(_ file: LayerFile, sha256: String? = nil) -> MapLayer {
         var shapes: [LayerShape] = []
         var lines: [LayerLine] = []
@@ -202,9 +208,10 @@ enum LayerGeometry {
             }
         }
         let points = file.points.enumerated().map { i, p in
-            LayerPoint(id: "\(file.id)/pt\(i)", name: p.name,
-                       coordinate: coordinate(lon: p.lon, lat: p.lat, datum: file.datum), color: color(p.color),
-                       kind: p.kind == "seat" ? .seat : p.kind == "area" ? .area : .home)
+            let ptag = pointTag(p, updated: file.updated, sha256: sha256)
+            return LayerPoint(id: "\(file.id)@\(ptag)/pt\(i)", name: p.name,
+                              coordinate: coordinate(lon: p.lon, lat: p.lat, datum: file.datum), color: color(p.color),
+                              kind: p.kind == "seat" ? .seat : p.kind == "area" ? .area : .home)
         }
         let centre = coordinate(lon: file.region.lon, lat: file.region.lat, datum: file.datum)
         return MapLayer(
@@ -258,6 +265,11 @@ final class LayerStore {
     /// Every layer in index order (the order they stack on the map).
     private(set) var layers: [MapLayer] = []
     private(set) var enabled: Set<String>
+    private(set) var visibleShapes: [LayerShape] = []
+    private(set) var visibleLines: [LayerLine] = []
+    private(set) var visiblePoints: [LayerPoint] = []
+    private(set) var wantsMutedBase = false
+    private(set) var groups: [(name: String, layers: [MapLayer])] = []
     /// Shown in the layer panel: when the index was last read, or why not.
     private(set) var status: String?
     private(set) var isRefreshing = false
@@ -265,6 +277,11 @@ final class LayerStore {
 
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "layers")
     private static let enabledKey = "layersEnabled"
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
     nonisolated static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Chizu/layers", isDirectory: true)
 
@@ -294,38 +311,23 @@ final class LayerStore {
         #endif
     }
 
-    private var visibleLayers: [MapLayer] {
-        layers.filter { enabled.contains($0.id) }
-    }
-
-    var visibleShapes: [LayerShape] {
-        visibleLayers.flatMap(\.shapes)
-    }
-
-    var wantsMutedBase: Bool {
-        visibleLayers.contains { $0.mutedBase }
-    }
-
-    var visibleLines: [LayerLine] {
-        visibleLayers.flatMap(\.lines)
-    }
-
-    var visiblePoints: [LayerPoint] {
+    private func rebuildDerived() {
+        let visible = layers.filter { enabled.contains($0.id) }
+        visibleShapes = visible.flatMap(\.shapes)
+        visibleLines = visible.flatMap(\.lines)
+        wantsMutedBase = visible.contains { $0.mutedBase }
         // One marker per place even when several layers of the same city are on.
         var seen = Set<String>()
-        return visibleLayers.flatMap(\.points).filter { p in
+        visiblePoints = visible.flatMap(\.points).filter { p in
             seen.insert("\(p.name) \(p.coordinate.latitude) \(p.coordinate.longitude)").inserted
         }
-    }
-
-    var groups: [(name: String, layers: [MapLayer])] {
         var order: [String] = []
         var byGroup: [String: [MapLayer]] = [:]
         for layer in layers {
             if byGroup[layer.group] == nil { order.append(layer.group) }
             byGroup[layer.group, default: []].append(layer)
         }
-        return order.map { ($0, byGroup[$0]!) }
+        groups = order.map { ($0, byGroup[$0]!) }
     }
 
     func isOn(_ id: String) -> Bool { enabled.contains(id) }
@@ -333,6 +335,7 @@ final class LayerStore {
     func set(_ id: String, on: Bool) {
         if on { enabled.insert(id) } else { enabled.remove(id) }
         UserDefaults.standard.set(enabled.sorted(), forKey: Self.enabledKey)
+        rebuildDerived()
     }
 
     /// Cached layers first (instant, offline), then the network.
@@ -358,7 +361,7 @@ final class LayerStore {
         do {
             let changed = try await Self.sync(indexURL: url)
             lastRefresh = Date()
-            if changed { await loadCache() }
+            if changed || layers.isEmpty { await loadCache() }
             status = "图层 \(Self.clock(Date())) 已检查，共 \(layers.count) 张"
             Self.log.info("layers synced from \(url.absoluteString, privacy: .private), changed \(changed)")
         } catch {
@@ -368,9 +371,7 @@ final class LayerStore {
     }
 
     private static func clock(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: date)
+        clockFormatter.string(from: date)
     }
 
     private func loadCache() async {
@@ -378,6 +379,7 @@ final class LayerStore {
             LayerStore.cachedEntries(in: LayerStore.directory).map { LayerGeometry.layer($0.file, sha256: $0.sha256) }
         }.value
         layers = built
+        rebuildDerived()
     }
 
     /// The index.json cached in `dir`; nil when missing or unreadable.
@@ -401,29 +403,45 @@ final class LayerStore {
         cachedEntries(in: dir).map(\.file)
     }
 
-    /// Downloads the index and every file whose SHA-256 is not already cached,
-    /// checks each against the index, then swaps the index in last, so a
-    /// half-finished update never leaves the cache pointing at missing files.
+    nonisolated private static func localMatches(_ entry: LayerIndex.Entry, in directory: URL) -> Bool {
+        guard let have = try? Data(contentsOf: directory.appendingPathComponent(entry.file)) else { return false }
+        return sha256(have) == entry.sha256
+    }
+
+    /// Downloads the index and every file whose local SHA-256 does not match the
+    /// index (missing, updated, or corrupted on disk), verifies every download
+    /// before touching disk, then commits the new files and swaps index.json last
+    /// so a mid-update failure never leaves a mixed or partial cache.
     /// Returns true when anything changed.
     nonisolated static func sync(indexURL: URL, directory: URL = LayerStore.directory) async throws -> Bool {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let indexData = try await fetch(indexURL)
         let index = try JSONDecoder().decode(LayerIndex.self, from: indexData)
-        let oldIndex = cachedIndex(in: directory)
-        if oldIndex.map({ $0.layers == index.layers }) == true,
-           index.layers.allSatisfy({ fm.fileExists(atPath: directory.appendingPathComponent($0.file).path) }) {
-            return false
-        }
         for entry in index.layers {
             guard !entry.file.contains("/"), !entry.file.hasPrefix(".") else { throw LayerError.badName(entry.file) }
-            let local = directory.appendingPathComponent(entry.file)
-            if let have = try? Data(contentsOf: local), sha256(have) == entry.sha256 { continue }
-            let fileURL = indexURL.deletingLastPathComponent().appendingPathComponent(entry.file)
-            let data = try await fetch(fileURL)
-            guard sha256(data) == entry.sha256 else { throw LayerError.checksum(entry.file) }
-            _ = try JSONDecoder().decode(LayerFile.self, from: data)
-            try data.write(to: local, options: .atomic)
+        }
+        let needed = index.layers.filter { !localMatches($0, in: directory) }
+        let oldIndex = cachedIndex(in: directory)
+        if needed.isEmpty, oldIndex.map({ $0.layers == index.layers }) == true {
+            return false
+        }
+        let baseURL = indexURL.deletingLastPathComponent()
+        let downloaded: [(LayerIndex.Entry, Data)] = try await withThrowingTaskGroup(of: (LayerIndex.Entry, Data).self) { group in
+            for entry in needed {
+                group.addTask {
+                    let data = try await fetch(baseURL.appendingPathComponent(entry.file))
+                    guard sha256(data) == entry.sha256 else { throw LayerError.checksum(entry.file) }
+                    _ = try JSONDecoder().decode(LayerFile.self, from: data)
+                    return (entry, data)
+                }
+            }
+            var all: [(LayerIndex.Entry, Data)] = []
+            for try await item in group { all.append(item) }
+            return all
+        }
+        for (entry, data) in downloaded {
+            try data.write(to: directory.appendingPathComponent(entry.file), options: .atomic)
         }
         try indexData.write(to: directory.appendingPathComponent("index.json"), options: .atomic)
         let keep = Set(index.layers.map(\.file) + ["index.json"])

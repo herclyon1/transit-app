@@ -169,6 +169,36 @@ def main() -> int:
         check(any(p.get("dash") for p in layer["parts"]), "oue-rail lacks the freight / depot tracks")
     print("[6/6] oue_rail cutting checked" + (f"; {rail.name}: no-station lines, stations and freight tracks present" if rail.exists() else ""))
 
+    # 7. Incremental publish-layers diff_plan (only changed layers + index.json; 0 PUTs when identical)
+    pub_spec = importlib.util.spec_from_file_location("publish_layers", PUBLISH_SCRIPT)
+    pub = importlib.util.module_from_spec(pub_spec)
+    pub_spec.loader.exec_module(pub)
+    local_idx = {
+        "format": 1,
+        "generated": "2026-12-09T00:00:00Z",
+        "layers": [
+            {"id": "a", "file": "a.json", "sha256": "111"},
+            {"id": "b", "file": "b.json", "sha256": "222"},
+        ],
+    }
+    p_same, s_same = pub.diff_plan("relay/chizu-layers/tok", LAYERS_DIR, local_idx, local_idx, force=False)
+    check(p_same == [] and s_same == ["a.json", "b.json"], f"identical remote must skip all uploads: {p_same}, {s_same}")
+    remote_old = {
+        "format": 1,
+        "generated": "2026-12-08T00:00:00Z",
+        "layers": [
+            {"id": "a", "file": "a.json", "sha256": "111"},
+            {"id": "b", "file": "b.json", "sha256": "old"},
+        ],
+    }
+    p_inc, s_inc = pub.diff_plan("relay/chizu-layers/tok", LAYERS_DIR, local_idx, remote_old, force=False)
+    check([k.rsplit("/", 1)[-1] for k, _ in p_inc] == ["b.json", "index.json"] and s_inc == ["a.json"],
+          f"incremental diff must upload only changed layer + index: {p_inc}, {s_inc}")
+    p_force, s_force = pub.diff_plan("relay/chizu-layers/tok", LAYERS_DIR, local_idx, local_idx, force=True)
+    check([k.rsplit("/", 1)[-1] for k, _ in p_force] == ["a.json", "b.json", "index.json"] and s_force == [],
+          f"--force must upload every file: {p_force}, {s_force}")
+    print("[7/7] publish-layers incremental SHA-256 diff_plan checked")
+
     print("ALL EXPORT-LAYERS CHECKS PASSED")
     return 0
 

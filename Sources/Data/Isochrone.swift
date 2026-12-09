@@ -77,7 +77,7 @@ enum IsochroneError: LocalizedError, Equatable {
     /// Shown in the app, so written in Chinese for the user.
     var errorDescription: String? {
         switch self {
-        case .offline: "Mac 没有联网，连上网后再点一次"
+        case .offline: "没有联网，连上网后再点一次"
         case .timedOut: "路线服务响应太慢，稍后再点一次"
         case .unreachable: "路线服务连不上，稍后再点一次"
         case .busy: "路线服务现在太忙，稍后再点一次"
@@ -175,9 +175,16 @@ actor IsochroneService {
 
     private static let endpoint = URL(string: "https://valhalla1.openstreetmap.de/isochrone")!
     private static let log = Logger(subsystem: "com.herclyon.chizu", category: "isochrone")
+    private static let maxCacheEntries = 128
+    private static let userAgent: String = {
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1"
+        return "Chizu/\(ver) (com.herclyon.chizu)"
+    }()
 
     private let session: URLSession
     private var cache: [CacheKey: [IsochroneRing]] = [:]
+    private var cacheOrder: [CacheKey] = []
+    private var inFlight: [CacheKey: Task<[IsochroneRing], Error>] = [:]
 
     private struct CacheKey: Hashable {
         var costing: String
@@ -208,6 +215,17 @@ actor IsochroneService {
         }
     }
 
+    private func storeCached(_ rings: [IsochroneRing], for key: CacheKey) {
+        if cache[key] == nil {
+            cacheOrder.append(key)
+        }
+        cache[key] = rings
+        while cacheOrder.count > Self.maxCacheEntries {
+            let oldest = cacheOrder.removeFirst()
+            cache.removeValue(forKey: oldest)
+        }
+    }
+
     func rings(for mode: TravelMode, from origin: GeoPoint) async throws -> [IsochroneRing] {
         guard let costing = mode.costing else { return [] }
         let point = Self.rounded(origin)
@@ -216,27 +234,44 @@ actor IsochroneService {
             Self.log.notice("cache hit \(costing, privacy: .public) at \(point.latitude, privacy: .public),\(point.longitude, privacy: .public)")
             return cached
         }
-
-        let start = ContinuousClock.now
-        let chunks = Self.chunked(mode.ringMinutes)
-        let parts = try await withThrowingTaskGroup(of: [IsochroneRing].self) { group in
-            for minutes in chunks {
-                group.addTask { try await self.request(costing: costing, point: point, minutes: minutes) }
-            }
-            var all: [IsochroneRing] = []
-            for try await part in group { all += part }
-            return all
+        if let existing = inFlight[key] {
+            return try await existing.value
         }
-        let rings = parts.sorted { $0.minutes < $1.minutes }
-        let elapsed = start.duration(to: .now)
-        let ms = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
 
-        let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
-        Self.log.notice("fetched \(costing, privacy: .public) at \(point.latitude, privacy: .public),\(point.longitude, privacy: .public) in \(ms, privacy: .public) ms over \(chunks.count, privacy: .public) request(s): \(summary, privacy: .public)")
+        let chunks = Self.chunked(mode.ringMinutes)
+        let task = Task<[IsochroneRing], Error> {
+            let start = ContinuousClock.now
+            let parts = try await withThrowingTaskGroup(of: [IsochroneRing].self) { group in
+                for minutes in chunks {
+                    group.addTask { try await self.request(costing: costing, point: point, minutes: minutes) }
+                }
+                var all: [IsochroneRing] = []
+                for try await part in group { all += part }
+                return all
+            }
+            let rings = parts.sorted { $0.minutes < $1.minutes }
+            let elapsed = start.duration(to: .now)
+            let ms = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
 
-        try Task.checkCancellation()
-        cache[key] = rings
-        return rings
+            let summary = rings.map { "\($0.minutes)min:\($0.pointCount)pts" }.joined(separator: " ")
+            Self.log.notice("fetched \(costing, privacy: .public) at \(point.latitude, privacy: .public),\(point.longitude, privacy: .public) in \(ms, privacy: .public) ms over \(chunks.count, privacy: .public) request(s): \(summary, privacy: .public)")
+            return rings
+        }
+        inFlight[key] = task
+        do {
+            let rings = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            inFlight.removeValue(forKey: key)
+            try Task.checkCancellation()
+            storeCached(rings, for: key)
+            return rings
+        } catch {
+            inFlight.removeValue(forKey: key)
+            throw error
+        }
     }
 
     private nonisolated func request(costing: String, point: GeoPoint, minutes: [Int]) async throws -> [IsochroneRing] {
@@ -251,7 +286,7 @@ actor IsochroneService {
         components.queryItems = [URLQueryItem(name: "json", value: json)]
 
         var request = URLRequest(url: components.url!, timeoutInterval: 20)
-        request.setValue("Chizu/0.0.1 (com.herclyon.chizu)", forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
 
         let data: Data
         let response: URLResponse

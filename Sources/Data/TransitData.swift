@@ -1011,8 +1011,11 @@ struct ReachDiskCache: Sendable {
 
     func load(_ key: String, now: Date = Date()) -> StoredReach? {
         let file = url(for: key)
-        guard let data = try? Data(contentsOf: file),
-              let stored = try? JSONDecoder().decode(StoredReach.self, from: data) else { return nil }
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        guard let stored = try? JSONDecoder().decode(StoredReach.self, from: data) else {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
         guard stored.key == key, now.timeIntervalSince(stored.savedAt) < Self.lifetime, stored.savedAt <= now.addingTimeInterval(60) else {
             try? FileManager.default.removeItem(at: file)
             return nil
@@ -1021,8 +1024,22 @@ struct ReachDiskCache: Sendable {
     }
 
     func save(_ stored: StoredReach) {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(stored) { try? data.write(to: url(for: stored.key), options: .atomic) }
+        pruneExpired(now: stored.savedAt)
+    }
+
+    /// Removes cache files older than `lifetime` so stale entries do not accumulate on disk.
+    func pruneExpired(now: Date = Date()) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        for file in files where file.pathExtension == "json" {
+            if let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               now.timeIntervalSince(mtime) >= Self.lifetime {
+                try? fm.removeItem(at: file)
+            }
+        }
     }
 }
 
@@ -1120,8 +1137,13 @@ actor StationIndex {
         report.tiles = tiles.count
 
         let dir = directory
+        let maxSearchConcurrency = 4
         let found = await withTaskGroup(of: ([Station]?, Bool).self) { group in
-            for (a, b) in tiles {
+            var next = 0
+            func enqueue() {
+                guard next < tiles.count else { return }
+                let (a, b) = tiles[next]
+                next += 1
                 group.addTask {
                     let file = dir.appendingPathComponent("\(a)_\(b).json")
                     if let data = try? Data(contentsOf: file), let cached = try? JSONDecoder().decode([Station].self, from: data) {
@@ -1132,8 +1154,12 @@ actor StationIndex {
                     return (fresh, false)
                 }
             }
+            for _ in 0 ..< min(maxSearchConcurrency, tiles.count) { enqueue() }
             var all: [([Station]?, Bool)] = []
-            for await item in group { all.append(item) }
+            for await item in group {
+                all.append(item)
+                enqueue()
+            }
             return all
         }
         var stations: [Station] = []
@@ -1235,15 +1261,29 @@ actor TransitReachService {
     private let ledger: LedgerStore
     private var pool: [EtaHelper]
     private var prewarmTask: Task<PrewarmReport, Never>?
-    /// Complete results by cache key (see ReachDiskCache), also on disk.
+    /// Complete results by cache key (see ReachDiskCache), bounded in RAM and persisted on disk.
+    private static let maxMemoryCacheEntries = 16
     private var cache: [String: (date: Date, reach: TransitReach)] = [:]
+    private var cacheOrder: [String] = []
     private let diskCache: ReachDiskCache
     /// Set by the probe to measure at another departure time.
     private var departureOverride: Date?
 
+    private func rememberInMemory(_ key: String, date: Date, reach: TransitReach) {
+        if cache[key] == nil {
+            cacheOrder.append(key)
+        }
+        cache[key] = (date, reach)
+        while cacheOrder.count > Self.maxMemoryCacheEntries {
+            let oldest = cacheOrder.removeFirst()
+            cache.removeValue(forKey: oldest)
+        }
+    }
+
     func setDepartureOverride(_ date: Date?) {
         departureOverride = date
         cache = [:]
+        cacheOrder = []
     }
 
     init(bundledDirectory: URL, supportDirectory: URL) {
@@ -1294,6 +1334,7 @@ actor TransitReachService {
     func setBreakBatch(_ mode: String?) {
         breakBatch = mode
         cache = [:]
+        cacheOrder = []
     }
 
     var poolSize: Int { pool.count }
@@ -1429,7 +1470,7 @@ actor TransitReachService {
             }
             if let stored = diskCache.load(cacheKey) {
                 let reach = stored.reach()
-                cache[cacheKey] = (stored.savedAt, reach)
+                rememberInMemory(cacheKey, date: stored.savedAt, reach: reach)
                 Self.log.notice("cache hit (disk) transit at \(origin.latitude, privacy: .public),\(origin.longitude, privacy: .public) saved \(stored.savedAt, privacy: .public)")
                 return reach
             }
@@ -1547,7 +1588,7 @@ actor TransitReachService {
         // asked again next time instead of being kept for a week.
         if complete {
             let now = Date()
-            cache[cacheKey] = (now, reach)
+            rememberInMemory(cacheKey, date: now, reach: reach)
             diskCache.save(StoredReach(
                 key: cacheKey, savedAt: now, origin: origin, reach: reach, field: field,
                 stationMinutes: stationMinutes, overrides: overrides
@@ -1751,14 +1792,16 @@ actor TransitReachService {
         process.terminationHandler = { _ in exited.signal() }
 
         return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
             try process.run()
-            stdin.fileHandleForWriting.write(input)
+            try? stdin.fileHandleForWriting.write(contentsOf: input)
             try? stdin.fileHandleForWriting.close()
             // Read to EOF and wait for the exit off the cooperative pool, so a
             // full pipe never blocks the helper and no Swift thread blocks.
             let data = await withCheckedContinuation { (continuation: CheckedContinuation<Data, Never>) in
                 DispatchQueue.global().async {
                     let data = stdout.fileHandleForReading.readDataToEndOfFile()
+                    try? stdout.fileHandleForReading.close()
                     exited.wait()
                     continuation.resume(returning: data)
                 }

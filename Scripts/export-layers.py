@@ -231,7 +231,8 @@ def part(name, polys, fill, fill_opacity, stroke, line_width, stroke_opacity=1.0
 
 def preview_title(shapes_path: str) -> str:
     """The bold title of the legend card on the preview.html next to a shapes.json."""
-    html = open(os.path.join(os.path.dirname(shapes_path), "preview.html"), encoding="utf-8").read()
+    with open(os.path.join(os.path.dirname(shapes_path), "preview.html"), encoding="utf-8") as f:
+        html = f.read()
     m = re.search(r"<b>(.*?)</b>", html)
     if not m:
         raise SystemExit(f"no <b> title in {os.path.dirname(shapes_path)}/preview.html")
@@ -330,18 +331,20 @@ def zones(city: str, kind: str) -> dict:
     np, _red, _orange, _unk, TEXT = _load_zones_deps()
     c = _load_city()[city]
     path = os.path.join(ZONES, "data", f"cls_{city}.npz")
-    C = np.load(path)
-    Z = json.load(open(os.path.join(ZONES, "data", f"zones2_{city}.json"), encoding="utf-8"))
-    P = json.load(open(os.path.join(os.path.dirname(ZONES), "place", city, "zones.json"), encoding="utf-8"))
+    with open(os.path.join(ZONES, "data", f"zones2_{city}.json"), encoding="utf-8") as f:
+        Z = json.load(f)
+    with open(os.path.join(os.path.dirname(ZONES), "place", city, "zones.json"), encoding="utf-8") as f:
+        P = json.load(f)
     study = np.array(P["cls"]) != -1
-    base = C["base_place"] if kind == "place" else C["base_home"]
     T = TEXT[(city, kind)]
-    if kind == "place":
-        masks = [C["p_red"] & base, C["p_orange"] & base] + ([C["p_unknown"] & base] if city == "urumqi" else [])
-        nums = [Z["place"]["red"], Z["place"]["orange"]] + ([Z["place"]["unknown"]] if city == "urumqi" else [])
-    else:
-        masks = [C["r_red"] & base, C["r_orange"] & base]
-        nums = [Z["home"]["red"], Z["home"]["orange"]]
+    with np.load(path) as C:
+        base = C["base_place"] if kind == "place" else C["base_home"]
+        if kind == "place":
+            masks = [C["p_red"] & base, C["p_orange"] & base] + ([C["p_unknown"] & base] if city == "urumqi" else [])
+            nums = [Z["place"]["red"], Z["place"]["orange"]] + ([Z["place"]["unknown"]] if city == "urumqi" else [])
+        else:
+            masks = [C["r_red"] & base, C["r_orange"] & base]
+            nums = [Z["home"]["red"], Z["home"]["orange"]]
     # render2.py: outside the study area a darker grey veil, inside it a light grey veil where nobody lives
     # ("不判"), then the zones (fill at 0.42 over the base map, darker edge).
     parts = [part("不算（研究范围外）", polygons(~study, city), "#969696", 0.28, "#969696", 0, 0),
@@ -385,46 +388,47 @@ def ea_units(z: int, groups: set[str], bbox: tuple[float, float, float, float]):
     from shapely.geometry import MultiPolygon, Polygon, box
     from shapely.ops import unary_union
 
-    tiles = vectortiles.PMTiles(EA_UNITS)
     w, s, e, n = bbox
     (x0, y0), (x1, y1) = mercator(w, n), mercator(e, s)
     pieces: dict = {}
     disputes: dict = {}
     group: dict = {}
     labels: dict = {}
-    for x in range(int(x0 * 2 ** z), int(x1 * 2 ** z) + 1):
-        for y in range(int(y0 * 2 ** z), int(y1 * 2 ** z) + 1):
-            t = tiles.tile(z, x, y)
-            if t is None:
-                continue
-            for layer, ext, p, typ, rings in vectortiles.features(t, {"units", "unitlab", "disp"}):
-                world = lambda q: (x * ext + q[0], y * ext + q[1])
-                if layer == "unitlab":
-                    if p.get("grp") in groups:
-                        labels[p["n"]] = world(rings[0][0])
+    ext = 4096
+    with vectortiles.PMTiles(EA_UNITS) as tiles:
+        for x in range(int(x0 * 2 ** z), int(x1 * 2 ** z) + 1):
+            for y in range(int(y0 * 2 ** z), int(y1 * 2 ** z) + 1):
+                t = tiles.tile(z, x, y)
+                if t is None:
                     continue
-                if layer == "units" and p.get("grp") not in groups:
-                    continue
-                polys = []
-                for r in rings:
-                    if len(r) < 3:
+                for layer, ext, p, typ, rings in vectortiles.features(t, {"units", "unitlab", "disp"}):
+                    world = lambda q: (x * ext + q[0], y * ext + q[1])
+                    if layer == "unitlab":
+                        if p.get("grp") in groups:
+                            labels[p["n"]] = world(rings[0][0])
                         continue
-                    a = sum(r[i - 1][0] * r[i][1] - r[i][0] * r[i - 1][1] for i in range(len(r)))
-                    if a > 0:  # MVT: positive shoelace area in y-down tile units is an outline, negative a hole
-                        polys.append([[world(q) for q in r]])
-                    elif polys:
-                        polys[-1].append([world(q) for q in r])
-                if not polys:
-                    continue
-                geom = make_valid(MultiPolygon([Polygon(pp[0], pp[1:]) for pp in polys]))
-                geom = geom.intersection(box(x * ext, y * ext, (x + 1) * ext, (y + 1) * ext))
-                if geom.is_empty:
-                    continue
-                if layer == "units":
-                    pieces.setdefault(p["n"], []).append(geom)
-                    group[p["n"]] = p["grp"]
-                else:
-                    disputes.setdefault(p["dn"], (p, []))[1].append(geom)
+                    if layer == "units" and p.get("grp") not in groups:
+                        continue
+                    polys = []
+                    for r in rings:
+                        if len(r) < 3:
+                            continue
+                        a = sum(r[i - 1][0] * r[i][1] - r[i][0] * r[i - 1][1] for i in range(len(r)))
+                        if a > 0:  # MVT: positive shoelace area in y-down tile units is an outline, negative a hole
+                            polys.append([[world(q) for q in r]])
+                        elif polys:
+                            polys[-1].append([world(q) for q in r])
+                    if not polys:
+                        continue
+                    geom = make_valid(MultiPolygon([Polygon(pp[0], pp[1:]) for pp in polys]))
+                    geom = geom.intersection(box(x * ext, y * ext, (x + 1) * ext, (y + 1) * ext))
+                    if geom.is_empty:
+                        continue
+                    if layer == "units":
+                        pieces.setdefault(p["n"], []).append(geom)
+                        group[p["n"]] = p["grp"]
+                    else:
+                        disputes.setdefault(p["dn"], (p, []))[1].append(geom)
     units = {k: (group[k], unary_union(v)) for k, v in pieces.items()}
     return units, labels, {k: (p, unary_union(v)) for k, (p, v) in disputes.items()}, ext * 2 ** z
 
@@ -586,7 +590,8 @@ def cn_tw() -> dict:
     from shapely.geometry import Polygon
     from shapely.ops import unary_union
 
-    pal = json.load(open(PALETTE, encoding="utf-8"))["colors"]
+    with open(PALETTE, encoding="utf-8") as f:
+        pal = json.load(f)["colors"]
     CHN, TWN = pal["CHN"]["hex"], pal["TWN"]["hex"]
     z = 8
     units, labels, disputes, world = ea_units(z, {"CHN", "TWN"}, (73, 3, 136, 54))
@@ -684,7 +689,8 @@ def cn_tw() -> dict:
         dict(part("争议区（官方主张）", disputed, "#5A5A5A", 0, "#5A5A5A", 1.2), dash=[5, 4]),
     ]
 
-    seats = json.load(open(TW_SEATS, encoding="utf-8"))
+    with open(TW_SEATS, encoding="utf-8") as f:
+        seats = json.load(f)
     points = [{"name": s["unit"], "lat": s["lat"], "lon": s["lon"], "color": darker(TWN, 0.62), "kind": "seat"}
               for s in seats["seats"]]
     missing = {n for n, (g, _) in units.items() if g == "TWN"} - {s["unit"] for s in seats["seats"]}
@@ -779,15 +785,29 @@ def tile_lines(fetch, layer: str, z: int, box: tuple) -> list:
 
 def gsi_tile(z: int, x: int, y: int) -> bytes | None:
     import gzip
+    import time
+    import urllib.error
     import urllib.request
-    req = urllib.request.Request(GSI_RAIL.format(z=z, x=x, y=y), headers={"User-Agent": "chizu-export-layers"})
-    try:
-        raw = urllib.request.urlopen(req, timeout=30).read()
-    except urllib.error.HTTPError as e:
-        if e.code == 404:  # no map data there (sea)
-            return None
-        raise
-    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+    url = GSI_RAIL.format(z=z, x=x, y=y)
+    last_err: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, headers={"User-Agent": "chizu-export-layers"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+            return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+        except urllib.error.HTTPError as e:
+            if e.code == 404:  # no map data there (sea)
+                return None
+            last_err = e
+            if e.code < 500 or attempt == 2:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = e
+            if attempt == 2:
+                raise
+        time.sleep(0.5 * (2 ** attempt))
+    raise last_err  # unreachable
 
 
 def away_from(lines: list, others: list, dist: float, min_len: float) -> list:
@@ -834,7 +854,8 @@ def oue_rail() -> dict:
     representative plus platforms the web map labels apart). Freight lines, depots and sidings, which N02
     does not have: 国土地理院 電子国土基本図 RailCL track farther than OTHER_TRACK_M from every N02 line.
     Colours: Data/rail-lines.json (each line's official colour, else its class colour)."""
-    meta = json.load(open(RAIL_LINES, encoding="utf-8"))
+    with open(RAIL_LINES, encoding="utf-8") as f:
+        meta = json.load(f)
     dlat, dlon = OUE_RAIL_KM / 111.32, OUE_RAIL_KM / (111.32 * math.cos(math.radians(OUE_GATE[0])))
     w, s, e, n = OUE_GATE[1] - dlon, OUE_GATE[0] - dlat, OUE_GATE[1] + dlon, OUE_GATE[0] + dlat
     world = 4096 * 2 ** RAIL_Z
@@ -847,38 +868,38 @@ def oue_rail() -> dict:
         return [round(p[0] / world * 360 - 180, 6),
                 round(math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * p[1] / world)))), 6)]
 
-    tiles = vectortiles.PMTiles(TRANSIT_TILES)
     by_line: dict = {}
-    for p, piece in tile_lines(tiles.tile, "rail", RAIL_Z, box):
-        by_line.setdefault((p.get("op", ""), p.get("n", ""), p.get("cls", "other")), []).append(piece)
-    passenger = [piece for pieces in by_line.values() for piece in pieces]
-    other = away_from([piece for _, piece in tile_lines(gsi_tile, "RailCL", RAIL_Z, box)],
-                      passenger, OTHER_TRACK_M / unit_m, 100 / unit_m)
-
     parts, legend, points = [], [], []
-    for (op, name, cls), pieces in sorted(by_line.items(), key=lambda kv: (kv[0][2] != "shinkansen", kv[0][2], kv[0][0], kv[0][1])):
-        info = meta["lines"].get(f"{op}/{name}", {})
-        colour, label = info.get("color", meta["class"].get(cls, meta["class"]["other"])), info.get("label", f"{op} {name}")
-        lines = [[lonlat(q) for q in douglas_peucker(piece, 2 / unit_m)] for piece in pieces]
-        parts.append(dict(part(label, [], colour, 0, colour, 4.5 if cls == "shinkansen" else 3.5), lines=lines))
-        legend.append({"color": colour, "text": f"{label}：{info['note']}" if "note" in info else label})
-        # The line's name once, about 800 m from the gate: near where the map is looked at, off the gate marker.
-        mid = min((q[len(q) // 2] for q in pieces), key=lambda m: abs(math.dist(m, gate) * unit_m - 800))
-        points.append({"name": label, **dict(zip(("lon", "lat"), lonlat(mid))), "color": colour, "kind": "area"})
-    if other:
-        lines = [[lonlat(q) for q in douglas_peucker(piece, 2 / unit_m)] for piece in other]
-        parts.insert(0, dict(part("其他轨道（货运线、车库、车站股道，不载客）", [], OTHER_TRACK, 0, OTHER_TRACK, 1.5), lines=lines, dash=[4, 3]))
-        legend.append({"color": OTHER_TRACK, "text": "虚线：货运线、车库、车站里的股道（不载客，国土地理院地图有、国土数値情報没有）"})
     stations = 0
-    for x in range(int(box[0] / 4096), int(box[2] / 4096) + 1):
-        for y in range(int(box[1] / 4096), int(box[3] / 4096) + 1):
-            for _, ext, p, typ, rings in vectortiles.features(tiles.tile(RAIL_Z, x, y) or b"", {"station"}):
-                q = (x * 4096 + rings[0][0][0] * 4096 / ext, y * 4096 + rings[0][0][1] * 4096 / ext)
-                inside_tile = x * 4096 <= q[0] < (x + 1) * 4096 and y * 4096 <= q[1] < (y + 1) * 4096
-                if int(p.get("lab", 0)) >= 1 and inside_tile and box[0] <= q[0] <= box[2] and box[1] <= q[1] <= box[3]:
-                    lon, lat = lonlat(q)
-                    points.append({"name": p["n"], "lat": lat, "lon": lon, "color": STATION, "kind": "seat"})
-                    stations += 1
+    with vectortiles.PMTiles(TRANSIT_TILES) as tiles:
+        for p, piece in tile_lines(tiles.tile, "rail", RAIL_Z, box):
+            by_line.setdefault((p.get("op", ""), p.get("n", ""), p.get("cls", "other")), []).append(piece)
+        passenger = [piece for pieces in by_line.values() for piece in pieces]
+        other = away_from([piece for _, piece in tile_lines(gsi_tile, "RailCL", RAIL_Z, box)],
+                          passenger, OTHER_TRACK_M / unit_m, 100 / unit_m)
+
+        for (op, name, cls), pieces in sorted(by_line.items(), key=lambda kv: (kv[0][2] != "shinkansen", kv[0][2], kv[0][0], kv[0][1])):
+            info = meta["lines"].get(f"{op}/{name}", {})
+            colour, label = info.get("color", meta["class"].get(cls, meta["class"]["other"])), info.get("label", f"{op} {name}")
+            lines = [[lonlat(q) for q in douglas_peucker(piece, 2 / unit_m)] for piece in pieces]
+            parts.append(dict(part(label, [], colour, 0, colour, 4.5 if cls == "shinkansen" else 3.5), lines=lines))
+            legend.append({"color": colour, "text": f"{label}：{info['note']}" if "note" in info else label})
+            # The line's name once, about 800 m from the gate: near where the map is looked at, off the gate marker.
+            mid = min((q[len(q) // 2] for q in pieces), key=lambda m: abs(math.dist(m, gate) * unit_m - 800))
+            points.append({"name": label, **dict(zip(("lon", "lat"), lonlat(mid))), "color": colour, "kind": "area"})
+        if other:
+            lines = [[lonlat(q) for q in douglas_peucker(piece, 2 / unit_m)] for piece in other]
+            parts.insert(0, dict(part("其他轨道（货运线、车库、车站股道，不载客）", [], OTHER_TRACK, 0, OTHER_TRACK, 1.5), lines=lines, dash=[4, 3]))
+            legend.append({"color": OTHER_TRACK, "text": "虚线：货运线、车库、车站里的股道（不载客，国土地理院地图有、国土数値情報没有）"})
+        for x in range(int(box[0] / 4096), int(box[2] / 4096) + 1):
+            for y in range(int(box[1] / 4096), int(box[3] / 4096) + 1):
+                for _, ext, p, typ, rings in vectortiles.features(tiles.tile(RAIL_Z, x, y) or b"", {"station"}):
+                    q = (x * 4096 + rings[0][0][0] * 4096 / ext, y * 4096 + rings[0][0][1] * 4096 / ext)
+                    inside_tile = x * 4096 <= q[0] < (x + 1) * 4096 and y * 4096 <= q[1] < (y + 1) * 4096
+                    if int(p.get("lab", 0)) >= 1 and inside_tile and box[0] <= q[0] <= box[2] and box[1] <= q[1] <= box[3]:
+                        lon, lat = lonlat(q)
+                        points.append({"name": p["n"], "lat": lat, "lon": lon, "color": STATION, "kind": "seat"})
+                        stations += 1
     legend.append({"color": STATION, "text": f"车站（{stations} 个，点开地图放大看站名）"})
     points.append(place("大経大正门", OUE_GATE))
     return {
@@ -911,6 +932,18 @@ BUILDERS = {
 }
 
 
+def _atomic_write(path: str, data: bytes) -> None:
+    tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(REPO, "Layers"))
@@ -918,7 +951,12 @@ def main() -> None:
                                    "OUT/index.json is kept byte for byte (its file must match its SHA-256)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    only = set(a.only.split(",")) if a.only else set(BUILDERS)
+    if a.only is not None:
+        only = {s.strip() for s in a.only.split(",") if s.strip()}
+        if not only:
+            raise SystemExit("--only requires at least one layer id")
+    else:
+        only = set(BUILDERS)
     if only - set(BUILDERS):
         raise SystemExit(f"unknown layer ids: {sorted(only - set(BUILDERS))}")
     kept = {}
@@ -928,12 +966,16 @@ def main() -> None:
             # Without it the index would list only these layers, and publishing it would make every
             # app drop the others from its cache.
             raise SystemExit(f"--only keeps the other layers of {old}, which does not exist")
-        for e in json.load(open(old, encoding="utf-8"))["layers"]:
-            data = open(os.path.join(a.out, e["file"]), "rb").read()
+        with open(old, encoding="utf-8") as f:
+            old_index = json.load(f)
+        for e in old_index["layers"]:
+            with open(os.path.join(a.out, e["file"]), "rb") as f:
+                data = f.read()
             if hashlib.sha256(data).hexdigest() != e["sha256"]:
                 raise SystemExit(f"{e['file']} does not match {old}")
             kept[e["id"]] = e
     index = {"format": 1, "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "layers": []}
+    staged: list[tuple[str, bytes]] = []
     for lid, build in BUILDERS.items():
         if lid not in only:
             if lid in kept:
@@ -943,8 +985,7 @@ def main() -> None:
         L = build()
         data = json.dumps(L, ensure_ascii=False, separators=(",", ":")).encode()
         name = f"{L['id']}.json"
-        with open(os.path.join(a.out, name), "wb") as f:
-            f.write(data)
+        staged.append((os.path.join(a.out, name), data))
         index["layers"].append({"id": L["id"], "group": L["group"], "title": L["title"], "file": name,
                                 "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                                 "updated": L["updated"]})
@@ -954,8 +995,11 @@ def main() -> None:
               ", ".join(f"{p['name']} {len(p['polygons'])} 块 {sum(len(x) - 1 for x in p['polygons'])} 洞" +
                         (f" {len(p['lines'])} 条线" if "lines" in p else "") for p in L["parts"]) +
               f"  points {pts}")
-    with open(os.path.join(a.out, "index.json"), "w", encoding="utf-8") as f:
-        json.dump(index, f, ensure_ascii=False, indent=1)
+    # Commit layer files first, then index.json atomically — only after every requested builder succeeded.
+    for path, data in staged:
+        _atomic_write(path, data)
+    index_bytes = json.dumps(index, ensure_ascii=False, indent=1).encode("utf-8")
+    _atomic_write(os.path.join(a.out, "index.json"), index_bytes)
     print("wrote", a.out)
 
 

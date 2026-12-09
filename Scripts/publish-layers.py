@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -40,14 +41,28 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / "Config" / "Local.xcconfig"
 RELAY = Path.home() / "Claude" / "maa-automation" / "relay"
 PREFIX = "relay/chizu-layers"
+REQUIRED_ENV = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION")
 
 
 def env() -> dict:
     out = {}
-    for line in (Path.home() / ".config" / "ark" / "push.env").read_text(encoding="utf-8").splitlines():
-        if "=" in line and not line.startswith("#"):
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip().strip('"')
+    env_path = Path.home() / ".config" / "ark" / "push.env"
+    if not env_path.exists():
+        raise SystemExit(f"missing COS credentials file: {env_path}")
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            v = v[1:-1]
+        out[k.strip()] = v
+    missing = [k for k in REQUIRED_ENV if not out.get(k)]
+    if missing:
+        raise SystemExit(f"{env_path} missing keys: {', '.join(missing)}")
     return out
 
 
@@ -58,16 +73,53 @@ def index_url_from_local() -> str | None:
     return m.group(1).replace("/$()/", "//") if m else None
 
 
+def fetch_remote_index(url: str) -> dict | None:
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read())
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return None
+
+
+def diff_plan(base: str, src: Path, index: dict, remote: dict | None, force: bool = False) -> tuple[list[tuple[str, Path]], list[str]]:
+    """Return ([(cos_key, path), ...], skipped_files). Only changed/new layers are queued unless force=True."""
+    remote_sha = {}
+    if remote and not force and isinstance(remote.get("layers"), list):
+        for entry in remote["layers"]:
+            if isinstance(entry, dict) and entry.get("file") and entry.get("sha256"):
+                remote_sha[entry["file"]] = entry["sha256"]
+    plan: list[tuple[str, Path]] = []
+    skipped: list[str] = []
+    for entry in index["layers"]:
+        fname = entry["file"]
+        if not force and remote_sha.get(fname) == entry["sha256"]:
+            skipped.append(fname)
+        else:
+            plan.append((f"{base}/{fname}", src / fname))
+    if force or plan or remote != index:
+        plan.append((f"{base}/index.json", src / "index.json"))
+    return plan, skipped
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=str(ROOT / "Layers"))
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true", help="re-upload every layer even when remote SHA-256 already matches")
+    ap.add_argument("--check-remote", action="store_true", help="with --dry-run, fetch remote index.json to show incremental diff")
     a = ap.parse_args()
     src = Path(a.dir)
-    index = json.loads((src / "index.json").read_text(encoding="utf-8"))
+    index_path = src / "index.json"
+    if not index_path.exists():
+        raise SystemExit(f"missing {index_path} - run Scripts/export-layers.py first")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
     files = [e["file"] for e in index["layers"]]
     for e in index["layers"]:
-        data = (src / e["file"]).read_bytes()
+        fpath = src / e["file"]
+        if not fpath.exists():
+            raise SystemExit(f"missing {fpath} - run Scripts/export-layers.py again")
+        data = fpath.read_bytes()
         if hashlib.sha256(data).hexdigest() != e["sha256"]:
             raise SystemExit(f"{e['file']} does not match index.json - run Scripts/export-layers.py again")
 
@@ -81,11 +133,24 @@ def main() -> None:
     if not m:
         raise SystemExit(f"Config/Local.xcconfig CHIZU_LAYER_INDEX_URL is not a {PREFIX}/<32 hex>/index.json URL on {host}")
     base = m.group(1)
-    plan = [(f"{base}/{f}", src / f) for f in files] + [(f"{base}/index.json", src / "index.json")]
+
+    remote = None
+    if not new and not a.force and (not a.dry_run or a.check_remote):
+        remote = fetch_remote_index(url)
+    plan, skipped = diff_plan(base, src, index, remote, force=a.force)
     if a.dry_run:
         print("index URL:", "(new, would be written to Config/Local.xcconfig)" if new else "(from Config/Local.xcconfig)")
+        if skipped:
+            print(f"  (unchanged on remote, skipped: {len(skipped)} layers)")
+        if not plan:
+            print(f"  up to date: all {len(files)} layers match remote (0 PUTs)")
+            return
         for key, path in plan:
             print(f"  PUT public-read {key.replace(base, base.rsplit('/', 1)[0] + '/<token>')}  {path.stat().st_size / 1e3:.1f} kB")
+        return
+
+    if not plan:
+        print(f"up to date: all {len(files)} layers match remote (0 uploaded)")
         return
 
     sys.path.insert(0, str(RELAY))
@@ -101,11 +166,13 @@ def main() -> None:
         if why:
             raise SystemExit(f"PUT {path.name} failed: {why}")
         print(f"  {path.name} uploaded")
+    if skipped:
+        print(f"  ({len(skipped)} unchanged layers skipped)")
     with urllib.request.urlopen(urllib.request.Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as r:
         back = json.loads(r.read())
     if back != index:
         raise SystemExit("index.json read back through the public URL differs from what was uploaded")
-    print(f"done: {len(files)} layers; the app picks them up on its next launch or 「检查更新」")
+    print(f"done: {len(files)} layers ({len(plan)} uploaded, {len(skipped)} skipped); the app picks them up on its next launch or 「检查更新」")
 
 
 if __name__ == "__main__":

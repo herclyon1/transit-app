@@ -221,6 +221,9 @@ var stale = StoredReach(key: key, savedAt: saved, origin: umeda, reach: cachedRe
 stale.key = "old-rule|" + key
 try! JSONEncoder().encode(stale).write(to: disk.url(for: key))
 check(disk.load(key) == nil, "an entry written under another rule is ignored")
+// Corrupt JSON file on disk is cleaned up on load.
+try! Data("not-json".utf8).write(to: disk.url(for: key))
+check(disk.load(key) == nil && !FileManager.default.fileExists(atPath: disk.url(for: key).path), "corrupt cache file is removed")
 try? FileManager.default.removeItem(at: cacheDir)
 print("result cache: round trip, rule change, expiry ok")
 

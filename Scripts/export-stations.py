@@ -38,32 +38,39 @@ def _tile_to_lonlat(z: int, x: int, y: int, px: float, py: float, extent: int) -
 
 
 def main() -> int:
-    pm = vectortiles.PMTiles(str(TRANSIT_TILES))
     xs, ys = _tile_range(ZOOM, 122.0, 24.0, 146.0, 46.0)
     seen: list[dict] = []
-    for x in xs:
-        for y in ys:
-            raw = pm.tile(ZOOM, x, y)
-            if not raw:
-                continue
-            for _layer, extent, props, gtype, rings in vectortiles.features(raw, {"station"}):
-                # N02 has one point per station per line (難波 four times). The web map's tiles mark one
-                # point per official 駅グループ (lab 1) and the platforms it labels apart (lab 2, e.g.
-                # 阪神 大阪梅田 450 m from 阪急's); lab 0 are the rest, the same stations again.
-                if gtype != 1 or not rings or not rings[0] or int(props.get("lab") or 0) < 1:
+    with vectortiles.PMTiles(str(TRANSIT_TILES)) as pm:
+        for x in xs:
+            for y in ys:
+                raw = pm.tile(ZOOM, x, y)
+                if not raw:
                     continue
-                px, py = rings[0][0]
-                if px < 0 or py < 0 or px >= extent or py >= extent:  # a neighbour tile's buffer
-                    continue
-                lon, lat = _tile_to_lonlat(ZOOM, x, y, px, py, extent)
-                name = (props.get("n") or "").strip()
-                if name:
-                    seen.append({"name": name, "lat": round(lat, 5), "lon": round(lon, 5), "pax": int(props.get("pax") or 0)})
+                for _layer, extent, props, gtype, rings in vectortiles.features(raw, {"station"}):
+                    # N02 has one point per station per line (難波 four times). The web map's tiles mark one
+                    # point per official 駅グループ (lab 1) and the platforms it labels apart (lab 2, e.g.
+                    # 阪神 大阪梅田 450 m from 阪急's); lab 0 are the rest, the same stations again.
+                    if gtype != 1 or not rings or not rings[0] or int(props.get("lab") or 0) < 1:
+                        continue
+                    px, py = rings[0][0]
+                    if px < 0 or py < 0 or px >= extent or py >= extent:  # a neighbour tile's buffer
+                        continue
+                    lon, lat = _tile_to_lonlat(ZOOM, x, y, px, py, extent)
+                    name = (props.get("n") or "").strip()
+                    if name:
+                        seen.append({"name": name, "lat": round(lat, 5), "lon": round(lon, 5), "pax": int(props.get("pax") or 0)})
 
     ordered = sorted(seen, key=lambda s: (-s["pax"], s["name"]))
     rows = [[s["name"], s["lat"], s["lon"]] for s in ordered]
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PATH.write_text(json.dumps(rows, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    tmp = OUT_PATH.with_name(f".{OUT_PATH.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(rows, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+        os.replace(tmp, OUT_PATH)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
     print(f"Exported {len(rows)} stations to {OUT_PATH} ({OUT_PATH.stat().st_size / 1024:.1f} KB)")
     return 0
 

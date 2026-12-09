@@ -431,7 +431,7 @@ struct ContentView: View {
                     // Draw the coarse grid right away; the refined edges replace it.
                     let reach = try await TransitReachService.shared.reach(from: point) { rings in
                         await MainActor.run {
-                            guard !Task.isCancelled else { return }
+                            guard !Task.isCancelled, fetchKey == key else { return }
                             shapes = Self.shapes(for: rings, mode: mode)
                             isLoading = false
                         }
@@ -448,6 +448,7 @@ struct ContentView: View {
                     rings = try await IsochroneService.shared.rings(for: mode, from: point)
                 }
                 try Task.checkCancellation()
+                guard fetchKey == key else { return }
                 shapes = Self.shapes(for: rings, mode: mode)
                 errorText = warning
                 isLoading = false
@@ -455,6 +456,7 @@ struct ContentView: View {
             } catch is CancellationError {
                 // A newer tap replaced this request; it owns the UI state.
             } catch {
+                guard fetchKey == key else { return }
                 shapes = []
                 errorText = (error as? LocalizedError)?.errorDescription ?? "路线服务连不上，稍后再点一次"
                 isLoading = false

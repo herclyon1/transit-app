@@ -57,6 +57,30 @@ struct LayersCheck {
         try write(layerJSON.replacingOccurrences(of: "坐车 40 分", with: "坐车 45 分"))
         check(try await LayerStore.sync(indexURL: indexURL, directory: cache), "update copies the new file")
         check(LayerStore.cached(in: cache).first?.legend.first?.text == "坐车 45 分", "updated layer read")
+        // Corrupt cached file while index.json still matches remote must self-heal.
+        try Data("corrupted".utf8).write(to: cache.appendingPathComponent("t.json"), options: .atomic)
+        check(try await LayerStore.sync(indexURL: indexURL, directory: cache), "corrupted cached file triggers re-download")
+        check(LayerStore.cached(in: cache).first?.legend.first?.text == "坐车 45 分", "corrupted cached file restored")
+
+        // Multi-file atomic update: if file 2 fails checksum, file 1 on disk must NOT be overwritten.
+        let t2JSON = layerJSON.replacingOccurrences(of: #""id":"t""#, with: #""id":"t2""#).replacingOccurrences(of: "坐车 40 分", with: "图二旧版")
+        func writePair(_ l1: String, _ l2: String, corruptSecondSha: Bool = false) throws {
+            let d1 = Data(l1.utf8), d2 = Data(l2.utf8)
+            let s1 = SHA256.hash(data: d1).map { String(format: "%02x", $0) }.joined()
+            var s2 = SHA256.hash(data: d2).map { String(format: "%02x", $0) }.joined()
+            if corruptSecondSha { s2 = "0" + String(s2.dropFirst()) }
+            try d1.write(to: src.appendingPathComponent("t.json"))
+            try d2.write(to: src.appendingPathComponent("t2.json"))
+            let idx = #"{"format":1,"generated":"x","layers":[{"id":"t","group":"测试","title":"测试图层","file":"t.json","sha256":"\#(s1)","bytes":\#(d1.count),"updated":"x"},{"id":"t2","group":"测试","title":"测试图层2","file":"t2.json","sha256":"\#(s2)","bytes":\#(d2.count),"updated":"x"}]}"#
+            try Data(idx.utf8).write(to: src.appendingPathComponent("index.json"))
+        }
+        try writePair(layerJSON.replacingOccurrences(of: "坐车 40 分", with: "图一旧版"), t2JSON)
+        check(try await LayerStore.sync(indexURL: indexURL, directory: cache), "pair initial sync")
+        try writePair(layerJSON.replacingOccurrences(of: "坐车 40 分", with: "图一新版"), t2JSON.replacingOccurrences(of: "图二旧版", with: "图二新版"), corruptSecondSha: true)
+        do { _ = try await LayerStore.sync(indexURL: indexURL, directory: cache); check(false, "pair bad checksum should throw") }
+        catch is LayerError {}
+        let afterFail = LayerStore.cached(in: cache)
+        check(afterFail.count == 2 && afterFail[0].legend.first?.text == "图一旧版" && afterFail[1].legend.first?.text == "图二旧版", "atomic sync leaves BOTH files at old copy when file 2 fails")
         print("cache sync: ok")
 
         // Open lines, dashes and named places (cn-tw): optional, so the older layers decode unchanged.
@@ -70,6 +94,10 @@ struct LayersCheck {
             try JSONDecoder().decode(LayerFile.self, from: Data(linesJSON.replacingOccurrences(of: #""strokeOpacity":1"#, with: #""strokeOpacity":0.5"#).utf8))
         )
         check(lined.shapes[0].id != lined2.shapes[0].id, "style change produces new shape id without rebuilding entire Map")
+        let lined3 = LayerGeometry.layer(
+            try JSONDecoder().decode(LayerFile.self, from: Data(linesJSON.replacingOccurrences(of: #""lat":25"#, with: #""lat":25.1"#).utf8))
+        )
+        check(lined.points[0].id != lined3.points[0].id, "point change produces new point id without rebuilding entire Map")
         print("lines, dashes, places, style identity: ok")
 
         // 3. Real exported layers, if given: every polygon becomes one MKPolygon with its holes.

@@ -95,11 +95,25 @@ def tile_id(z: int, x: int, y: int) -> int:
 class PMTiles:
     def __init__(self, path: str):
         self.f = open(path, "rb")
-        h = self.f.read(127)
-        if h[:7] != b"PMTiles" or h[7] != 3:
-            raise ValueError(f"{path}: not a PMTiles v3 archive")
-        (self.root_off, self.root_len, _, _, self.leaf_off, _, self.data_off, _) = struct.unpack("<8Q", h[8:72])
-        self.internal_gzip, self.tile_gzip = h[97] == 2, h[98] == 2
+        try:
+            h = self.f.read(127)
+            if h[:7] != b"PMTiles" or h[7] != 3:
+                raise ValueError(f"{path}: not a PMTiles v3 archive")
+            (self.root_off, self.root_len, _, _, self.leaf_off, _, self.data_off, _) = struct.unpack("<8Q", h[8:72])
+            self.internal_gzip, self.tile_gzip = h[97] == 2, h[98] == 2
+        except Exception:
+            self.f.close()
+            raise
+
+    def close(self) -> None:
+        if self.f and not self.f.closed:
+            self.f.close()
+
+    def __enter__(self) -> "PMTiles":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _read(self, off: int, ln: int, gz: bool) -> bytes:
         self.f.seek(off)
