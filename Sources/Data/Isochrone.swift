@@ -257,6 +257,7 @@ actor IsochroneService {
     private var cache: [CacheKey: [IsochroneRing]] = [:]
     private var cacheOrder: [CacheKey] = []
     private var inFlight: [CacheKey: Task<[IsochroneRing], Error>] = [:]
+    private var inFlightWaiters: [CacheKey: Set<UUID>] = [:]
 
     private struct CacheKey: Hashable {
         var costing: String
@@ -266,6 +267,32 @@ actor IsochroneService {
     init(session: URLSession = .shared, cacheDirectory: URL? = IsochroneService.defaultCacheDirectory) {
         self.session = session
         self.diskCache = cacheDirectory.map { IsochroneDiskCache(directory: $0) }
+    }
+
+    private func dropWaiter(_ id: UUID, for key: CacheKey, task: Task<[IsochroneRing], Error>, cancelIfEmpty: Bool) {
+        guard var waiters = inFlightWaiters[key] else { return }
+        waiters.remove(id)
+        if waiters.isEmpty {
+            inFlightWaiters.removeValue(forKey: key)
+            if cancelIfEmpty {
+                task.cancel()
+            }
+        } else {
+            inFlightWaiters[key] = waiters
+        }
+    }
+
+    private func awaitShared(_ key: CacheKey, task: Task<[IsochroneRing], Error>) async throws -> [IsochroneRing] {
+        let waiterId = UUID()
+        inFlightWaiters[key, default: []].insert(waiterId)
+        defer {
+            dropWaiter(waiterId, for: key, task: task, cancelIfEmpty: false)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { await self.dropWaiter(waiterId, for: key, task: task, cancelIfEmpty: true) }
+        }
     }
 
     /// Rounds to 5 decimals (about 1 m): the request and the cache key use
@@ -322,7 +349,7 @@ actor IsochroneService {
             return stored.rings
         }
         if let existing = inFlight[key] {
-            return try await existing.value
+            return try await awaitShared(key, task: existing)
         }
 
         let chunks = Self.chunked(mode.ringMinutes)
@@ -346,18 +373,18 @@ actor IsochroneService {
         }
         inFlight[key] = task
         do {
-            let rings = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
+            let rings = try await awaitShared(key, task: task)
+            if inFlight[key] == task {
+                inFlight.removeValue(forKey: key)
             }
-            inFlight.removeValue(forKey: key)
             try Task.checkCancellation()
             storeCached(rings, for: key)
             diskCache?.save(StoredIsochrone(key: diskKey, savedAt: Date(), rings: rings))
             return rings
         } catch {
-            inFlight.removeValue(forKey: key)
+            if inFlight[key] == task && (inFlightWaiters[key]?.isEmpty ?? true) {
+                inFlight.removeValue(forKey: key)
+            }
             if Self.isTransientFallbackError(error), let stale = diskCache?.load(diskKey, allowExpired: true) {
                 Self.log.notice("using stale disk cache for \(costing, privacy: .public) after transient error: \(error.localizedDescription, privacy: .public)")
                 storeCached(stale.rings, for: key)
